@@ -118,10 +118,17 @@ public struct AntigravityCompletion: Codable, Equatable {
 }
 
 public struct AntigravitySnapshot: Codable, Equatable {
+    public struct WorkingObservation: Codable, Equatable {
+        public let observedAtMillis: Int64
+        public let inputAtMillis: Int64?
+        public let summaryUpdatedAtMillis: Int64?
+    }
+
     public var isAppRunning: Bool?
     public var isWorking: Bool?
     public var weeklyQuota: CodexUsageSnapshot?
     public var events: [AntigravityCompletion]?
+    public var workingObservation: WorkingObservation?
 
     public init(isAppRunning: Bool?, isWorking: Bool?, weeklyQuota: CodexUsageSnapshot? = nil, events: [AntigravityCompletion]? = nil) {
         self.isWorking = isWorking

@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"log"
 	"net/url"
 	"os"
 	"os/exec"
@@ -27,13 +28,14 @@ const completionFreshness = 30 * time.Second
 const markerRetention = 24 * time.Hour
 
 type task struct {
-	Conversation string `json:"conversation_id"`
-	Title        string `json:"title"`
-	Status       string `json:"status"`
-	Background   int    `json:"not_fully_idle"`
-	Killed       int    `json:"killed"`
-	InputMillis  int64  `json:"input_ms"`
-	InputStep    int    `json:"last_user_input_step_index"`
+	Conversation  string `json:"conversation_id"`
+	Title         string `json:"title"`
+	Status        string `json:"status"`
+	Background    int    `json:"not_fully_idle"`
+	Killed        int    `json:"killed"`
+	InputMillis   int64  `json:"input_ms"`
+	UpdatedMillis int64  `json:"updated_ms"`
+	InputStep     int    `json:"last_user_input_step_index"`
 }
 
 func (t task) eventID() string {
@@ -49,10 +51,17 @@ type Event struct {
 	NotifyUntil int64  `json:"notifyUntil"`
 }
 type Snapshot struct {
-	IsAppRunning *bool           `json:"isAppRunning"`
-	WeeklyQuota  *quota.Snapshot `json:"weeklyQuota,omitempty"`
-	IsWorking    *bool           `json:"isWorking"`
-	Events       []Event         `json:"events,omitempty"`
+	IsAppRunning       *bool               `json:"isAppRunning"`
+	WeeklyQuota        *quota.Snapshot     `json:"weeklyQuota,omitempty"`
+	IsWorking          *bool               `json:"isWorking"`
+	Events             []Event             `json:"events,omitempty"`
+	WorkingObservation *WorkingObservation `json:"workingObservation,omitempty"`
+}
+
+type WorkingObservation struct {
+	ObservedAtMillis       int64 `json:"observedAtMillis"`
+	InputAtMillis          int64 `json:"inputAtMillis,omitempty"`
+	SummaryUpdatedAtMillis int64 `json:"summaryUpdatedAtMillis,omitempty"`
 }
 
 type Source struct{ db, events string }
@@ -89,7 +98,7 @@ func (s Source) tasks(ctx context.Context, version dbStamp) ([]task, error) {
 	if version.WAL.Modified.IsZero() {
 		uri.RawQuery += "&immutable=1"
 	}
-	const query = "SELECT conversation_id,title,status,not_fully_idle,killed,CAST((julianday(last_user_input_time)-2440587.5)*86400000 AS INTEGER) AS input_ms,last_user_input_step_index FROM conversation_summaries WHERE nesting_depth=0 AND parent_conversation_id=''"
+	const query = "SELECT conversation_id,title,status,not_fully_idle,killed,CAST((julianday(last_user_input_time)-2440587.5)*86400000 AS INTEGER) AS input_ms,CAST(ROUND((julianday(last_modified_time)-2440587.5)*86400000) AS INTEGER) AS updated_ms,last_user_input_step_index FROM conversation_summaries WHERE nesting_depth=0 AND parent_conversation_id=''"
 	out, err := exec.CommandContext(ctx, "/usr/bin/sqlite3", "-init", "/dev/null", "-batch", "-readonly", "-json", "-cmd", ".timeout 250", uri.String(), query).Output()
 	if err != nil {
 		return nil, err
@@ -242,6 +251,22 @@ func (m *Monitor) refresh(ctx context.Context, now time.Time) {
 	}
 	snapshot.Events = m.recentCompletions(now)
 	m.mu.Lock()
+	snapshot.WorkingObservation = m.snapshot.WorkingObservation
+	if !boolPtrEqual(m.snapshot.IsWorking, snapshot.IsWorking) {
+		observation := WorkingObservation{ObservedAtMillis: time.Now().UnixMilli()}
+		if snapshot.IsWorking != nil && *snapshot.IsWorking {
+			for _, row := range m.tasks {
+				if row.isWorking() && row.UpdatedMillis > observation.SummaryUpdatedAtMillis {
+					observation.InputAtMillis = row.InputMillis
+					observation.SummaryUpdatedAtMillis = row.UpdatedMillis
+				}
+			}
+		}
+		snapshot.WorkingObservation = &observation
+		log.Printf("Antigravity working state: running=%t known=%t observed_ms=%d input_ms=%d summary_updated_ms=%d",
+			snapshot.IsWorking != nil && *snapshot.IsWorking, snapshot.IsWorking != nil,
+			observation.ObservedAtMillis, observation.InputAtMillis, observation.SummaryUpdatedAtMillis)
+	}
 	changed := !antigravitySnapshotsEqual(m.snapshot, snapshot)
 	m.snapshot = snapshot
 	onChange := m.onChange
@@ -281,13 +306,17 @@ func boolPtrEqual(a, b *bool) bool {
 	return *a == *b
 }
 
+func (t task) isWorking() bool {
+	return t.Killed == 0 && (t.Status == running || t.Background != 0)
+}
+
 func workingState(tasks []task, appRunning *bool) *bool {
 	known := true
 	for _, row := range tasks {
 		if row.Killed != 0 {
 			continue
 		}
-		if row.Status == running || row.Background != 0 {
+		if row.isWorking() {
 			return appRunning
 		}
 		if row.Status != idle {

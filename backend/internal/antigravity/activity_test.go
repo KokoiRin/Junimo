@@ -8,6 +8,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"junimo/backend/internal/processwatch"
 )
 
 // 桌面开启时，任一主会话运行或留有后台工作就点亮圆环，关闭桌面后遗留的运行记录和已终止的任务都保持静止。
@@ -51,9 +53,9 @@ func TestStopAndSummary(t *testing.T) {
 	}
 	record("root")
 	record("child")
-	sql(`CREATE TABLE conversation_summaries(conversation_id,title,status,not_fully_idle,killed,last_user_input_time,last_user_input_step_index,nesting_depth,parent_conversation_id);
-    INSERT INTO conversation_summaries VALUES('root','Example','CASCADE_RUN_STATUS_IDLE',1,0,'2000-01-01 10:00:00+00:00',5,0,''),
-    ('child','Child','CASCADE_RUN_STATUS_IDLE',0,0,'2000-01-01 10:00:00+00:00',3,1,'root')`)
+	sql(`CREATE TABLE conversation_summaries(conversation_id,title,status,not_fully_idle,killed,last_user_input_time,last_user_input_step_index,nesting_depth,parent_conversation_id,last_modified_time);
+    INSERT INTO conversation_summaries VALUES('root','Example','CASCADE_RUN_STATUS_IDLE',1,0,'2000-01-01 10:00:00+00:00',5,0,'','2000-01-01 10:00:01+00:00'),
+    ('child','Child','CASCADE_RUN_STATUS_IDLE',0,0,'2000-01-01 10:00:00+00:00',3,1,'root','2000-01-01 10:00:01+00:00')`)
 	read := func() []Event { m.refresh(context.Background(), time.Now()); return m.Snapshot().Events }
 	if len(read()) != 0 {
 		t.Fatal("background work still running")
@@ -78,6 +80,41 @@ func TestStopAndSummary(t *testing.T) {
 	sql("UPDATE conversation_summaries SET last_user_input_time='2099-01-01 10:00:00+00:00'")
 	if len(read()) != 0 {
 		t.Fatal("old stop associated with a newer input")
+	}
+}
+
+// 桌面应用运行时，摘要从工作切到空闲应产生两次观测，重复读取工作态时保留第一次的观测时间和输入、摘要时间。
+func TestWorkingObservationChangesWithState(t *testing.T) {
+	source := DesktopSource(t.TempDir())
+	if err := os.MkdirAll(filepath.Dir(source.db), 0700); err != nil {
+		t.Fatal(err)
+	}
+	sql := func(query string) {
+		t.Helper()
+		if out, err := exec.Command("/usr/bin/sqlite3", "-init", "/dev/null", source.db, query).CombinedOutput(); err != nil {
+			t.Fatalf("sqlite: %s %v", out, err)
+		}
+	}
+	sql(`CREATE TABLE conversation_summaries(conversation_id,title,status,not_fully_idle,killed,last_user_input_time,last_user_input_step_index,nesting_depth,parent_conversation_id,last_modified_time);
+	INSERT INTO conversation_summaries VALUES('root','Task','CASCADE_RUN_STATUS_RUNNING',0,0,'2000-01-01 00:00:00+00:00',5,0,'','2000-01-01 00:00:02+00:00');`)
+	monitor := NewMonitor(source)
+	monitor.watcher = processwatch.NewFunc("Antigravity", func(context.Context, string) (int, *bool) { return 0, new(true) })
+	monitor.refresh(t.Context(), time.Now())
+	working := monitor.Snapshot()
+	if working.IsWorking == nil || !*working.IsWorking || working.WorkingObservation == nil ||
+		working.WorkingObservation.InputAtMillis != 946684800000 ||
+		working.WorkingObservation.SummaryUpdatedAtMillis != 946684802000 {
+		t.Fatalf("工作态未携带摘要的原始时间：%+v", working.WorkingObservation)
+	}
+	monitor.refresh(t.Context(), time.Now())
+	if monitor.Snapshot().WorkingObservation != working.WorkingObservation {
+		t.Fatal("工作态未变时不应生成新的观测")
+	}
+	sql("UPDATE conversation_summaries SET status='CASCADE_RUN_STATUS_IDLE'")
+	monitor.refresh(t.Context(), time.Now())
+	done := monitor.Snapshot()
+	if done.IsWorking == nil || *done.IsWorking || done.WorkingObservation == nil || done.WorkingObservation == working.WorkingObservation {
+		t.Fatal("工作结束应生成新的空闲观测")
 	}
 }
 
@@ -123,7 +160,7 @@ func TestStopWaitsForMatchingInputStep(t *testing.T) {
 			t.Fatalf("%v: %s", err, out)
 		}
 	}
-	sql("CREATE TABLE conversation_summaries(conversation_id,title,status,not_fully_idle,killed,last_user_input_time,last_user_input_step_index,nesting_depth,parent_conversation_id); INSERT INTO conversation_summaries VALUES('root','previous','CASCADE_RUN_STATUS_IDLE',0,0,'2000-01-01',2,0,'')")
+	sql("CREATE TABLE conversation_summaries(conversation_id,title,status,not_fully_idle,killed,last_user_input_time,last_user_input_step_index,nesting_depth,parent_conversation_id,last_modified_time); INSERT INTO conversation_summaries VALUES('root','previous','CASCADE_RUN_STATUS_IDLE',0,0,'2000-01-01',2,0,'','2000-01-01')")
 	m := NewMonitor(s)
 	read := func() []Event { m.refresh(t.Context(), time.Now()); return m.Snapshot().Events }
 	stop := func() {

@@ -1,4 +1,5 @@
 import JunimoCore
+import OSLog
 import SwiftUI
 
 // JunimoSurfaceView 在折叠用量圆环与展开 companion 面板之间切换。
@@ -137,12 +138,13 @@ struct JunimoSurfaceView: View {
     private var antigravityRing: some View {
         Group {
             if let weekly = state.surfaceState.antigravity?.weeklyQuota, weekly.status == .available {
-                usageRing(weekly, palette: .antigravity, working: state.surfaceState.antigravity?.isWorking == true)
+                usageRing(weekly, palette: .antigravity, working: state.surfaceState.antigravity?.isWorking == true,
+                          onWorkingAppearance: logAntigravityWorkingRing)
             } else {
                 ZStack {
                     Circle().strokeBorder(UsageRingPalette.antigravity.idle.opacity(0.38), lineWidth: ringStroke)
                     if state.surfaceState.antigravity?.isWorking == true {
-                        WorkingQuotaArc(fraction: 0.35, palette: .antigravity)
+                        WorkingQuotaArc(fraction: 0.35, palette: .antigravity, onAppearance: logAntigravityWorkingRing)
                     }
                 }
             }
@@ -151,6 +153,12 @@ struct JunimoSurfaceView: View {
         .help(antigravitySummary)
         .accessibilityElement(children: .ignore)
         .accessibilityLabel(antigravitySummary)
+    }
+
+    private static let antigravityLogger = Logger(subsystem: "local.junimo.shell", category: "antigravity-activity")
+
+    private func logAntigravityWorkingRing(reduceMotion: Bool) {
+        Self.antigravityLogger.notice("Antigravity working ring appeared expanded=\(state.isExpanded) reduced_motion=\(reduceMotion)")
     }
 
     private var codexWorking: Bool { state.surfaceState.activity.isWorking == true }
@@ -265,13 +273,14 @@ struct JunimoSurfaceView: View {
             .accessibilityIdentifier("usage.\(name)")
     }
 
-    private func usageRing(_ usage: CodexUsageSnapshot, palette: UsageRingPalette, working: Bool) -> some View {
+    private func usageRing(_ usage: CodexUsageSnapshot, palette: UsageRingPalette, working: Bool,
+                           onWorkingAppearance: ((Bool) -> Void)? = nil) -> some View {
         ZStack {
             Circle().strokeBorder(.white.opacity(0.12), lineWidth: ringStroke)
             if usage.status == .available, let remaining = usage.primary?.remainingPercent {
                 let fraction = CGFloat(min(100, max(0, remaining))) / 100
                 if working {
-                    WorkingQuotaArc(fraction: fraction, palette: palette)
+                    WorkingQuotaArc(fraction: fraction, palette: palette, onAppearance: onWorkingAppearance)
                 } else if fraction > 0 {
                     Circle().inset(by: ringStroke / 2)
                         .trim(from: 0, to: fraction)
@@ -279,7 +288,7 @@ struct JunimoSurfaceView: View {
                         .rotationEffect(.degrees(-90))
                 }
             } else {
-                if working { WorkingQuotaArc(fraction: 0, palette: palette) }
+                if working { WorkingQuotaArc(fraction: 0, palette: palette, onAppearance: onWorkingAppearance) }
                 Text(usage.status == .loading ? "·" : "—")
                     .font(.system(size: 7, weight: .bold))
                     .foregroundStyle(statusColor(usage, accent: palette.idle))
@@ -361,6 +370,7 @@ struct UsageRingPalette {
 private struct WorkingQuotaArc: View {
     let fraction: CGFloat
     let palette: UsageRingPalette
+    var onAppearance: ((Bool) -> Void)?
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var spinning = false
 
@@ -368,7 +378,10 @@ private struct WorkingQuotaArc: View {
         RotatingQuotaStroke(fraction: fraction, palette: palette, degrees: spinning && !reduceMotion ? 270 : -90)
             .animation(reduceMotion ? nil : .linear(duration: 2.4).repeatForever(autoreverses: false),
                        value: spinning && !reduceMotion)
-            .onAppear { spinning = true }
+            .onAppear {
+                spinning = true
+                onAppearance?(reduceMotion)
+            }
     }
 }
 

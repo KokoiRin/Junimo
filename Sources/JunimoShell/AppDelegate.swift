@@ -1,6 +1,7 @@
 import AppKit
 import Combine
 import JunimoCore
+import OSLog
 
 @MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
@@ -12,6 +13,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var completionNotificationGate = CodexCompletionNotificationGate()
     private var antigravityNotificationGate = AntigravityCompletionNotificationGate()
     private let notificationService = MacCodexCompletionNotificationService()
+    private let activityLogger = Logger(subsystem: "local.junimo.shell", category: "antigravity-activity")
+    private var lastAntigravityWorking: Bool?
     private var allowsTermination = false
     private var pendingReopen = false
 
@@ -113,6 +116,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         activityObservation = state.$surfaceState
             .sink { [weak self] snapshot in
                 guard let self else { return }
+                let antigravity = snapshot.antigravity
+                if lastAntigravityWorking != antigravity?.isWorking {
+                    lastAntigravityWorking = antigravity?.isWorking
+                    let status = lastAntigravityWorking.map { $0 ? "working" : "idle" } ?? "unknown"
+                    let observation = lastAntigravityWorking == nil ? nil : antigravity?.workingObservation
+                    activityLogger.notice("Received Antigravity state \(status, privacy: .public) revision=\(snapshot.revision) observed_ms=\(observation?.observedAtMillis ?? 0) input_ms=\(observation?.inputAtMillis ?? 0) summary_updated_ms=\(observation?.summaryUpdatedAtMillis ?? 0)")
+                }
                 if let event = completionNotificationGate.observe(snapshot.activity.completionEvent) {
                     notificationService.notifyCompletion(event)
                 }
