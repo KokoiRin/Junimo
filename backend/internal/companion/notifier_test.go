@@ -49,3 +49,24 @@ func TestChangeNotifierWakesOnNotifyTimeoutAndShutdown(t *testing.T) {
 		t.Fatal("Wait did not exit immediately on server shutdown")
 	}
 }
+
+type notifyAtSelect struct {
+	context.Context
+	notifier *changeNotifier
+}
+
+func (c notifyAtSelect) Done() <-chan struct{} {
+	c.notifier.Notify()
+	return c.Context.Done()
+}
+
+// 通知和计时器同时就绪时，无论选中哪一个分支，新的版本都必须伴随一份可读取的快照。
+func TestTimeoutConcurrentWithChange(t *testing.T) {
+	for range 20 {
+		n := newChangeNotifier()
+		version, changed := n.Wait(notifyAtSelect{t.Context(), n}, nil, 1, time.Nanosecond)
+		if !changed || version != 2 {
+			t.Fatalf("version=%d changed=%t", version, changed)
+		}
+	}
+}

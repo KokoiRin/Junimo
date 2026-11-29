@@ -25,14 +25,16 @@ public enum AppShortcutError: LocalizedError {
 
 public protocol AppShortcutsBackend: AnyObject {
     var supportsLongPolling: Bool { get }
+    var shortcutsInstanceID: String? { get }
     func loadAppShortcuts() async throws -> AppShortcutList
     func waitForAppShortcutsChange(after revision: UInt64) async throws -> AppShortcutList?
-    func saveAppShortcuts(_ items: [AppShortcut], revision: UInt64) async throws -> AppShortcutList
+    func saveAppShortcuts(_ items: [AppShortcut], revision: UInt64, instanceID: String?) async throws -> AppShortcutList
     func selectAppShortcut(_ request: AppShortcutSelectionRequest) async throws -> AppShortcut?
 }
 
 public extension AppShortcutsBackend {
     var supportsLongPolling: Bool { false }
+    var shortcutsInstanceID: String? { nil }
     func waitForAppShortcutsChange(after revision: UInt64) async throws -> AppShortcutList? {
         try await loadAppShortcuts()
     }
@@ -63,6 +65,7 @@ public final class AppShortcutsStore: ObservableObject {
     @Published public private(set) var error: String?
     private let backend: AppShortcutsBackend
     private var loadTask: Task<Void, Never>?
+    private var confirmedInstanceID: String?
     private var hasLoadError = false
     private let refreshInterval: UInt64
 
@@ -75,19 +78,20 @@ public final class AppShortcutsStore: ObservableObject {
         loadTask = Task { [weak self] in
             while !Task.isCancelled {
                 guard let self else { return }
+                let instanceID = backend.shortcutsInstanceID
                 var shouldSleep = !backend.supportsLongPolling
                 if !isSaving {
                     do {
                         let value: AppShortcutList?
-                        if backend.supportsLongPolling && isLoaded {
+                        if backend.supportsLongPolling && isLoaded && confirmedInstanceID == instanceID {
                             value = try await backend.waitForAppShortcutsChange(after: revision)
                         } else {
                             value = try await backend.loadAppShortcuts()
                         }
                         guard !Task.isCancelled else { return }
-                        if !isSaving {
+                        if !isSaving && backend.shortcutsInstanceID == instanceID {
                             if let value {
-                                accept(value)
+                                if !accept(value, instanceID: instanceID) { shouldSleep = true }
                             }
                             if hasLoadError { error = nil; hasLoadError = false }
                         }
@@ -111,24 +115,39 @@ public final class AppShortcutsStore: ObservableObject {
     public func stop() { loadTask?.cancel(); loadTask = nil }
     public func save(_ proposed: [AppShortcut], basedOn revision: UInt64) async {
         guard isLoaded, !isSaving else { return }
+        let instanceID = confirmedInstanceID
+        guard backend.shortcutsInstanceID == instanceID else {
+            error = AppShortcutError.conflict.localizedDescription
+            return
+        }
         isSaving = true
         hasLoadError = false
         defer { isSaving = false }
         do {
-            accept(try await backend.saveAppShortcuts(proposed, revision: revision))
+            let value = try await backend.saveAppShortcuts(proposed, revision: revision, instanceID: instanceID)
+            guard backend.shortcutsInstanceID == instanceID else { throw AppShortcutError.conflict }
+            accept(value, instanceID: instanceID)
             error = nil
         } catch AppShortcutError.conflict {
             // 冲突不自动重放整表覆盖；重新读取后让用户按最新列表确认操作。
-            if let latest = try? await backend.loadAppShortcuts() { accept(latest) }
+            let reloadInstanceID = backend.shortcutsInstanceID
+            if let latest = try? await backend.loadAppShortcuts(),
+               backend.shortcutsInstanceID == reloadInstanceID {
+                accept(latest, instanceID: reloadInstanceID)
+            }
             error = AppShortcutError.conflict.localizedDescription
         } catch { self.error = error.localizedDescription }
     }
 
-    private func accept(_ value: AppShortcutList) {
-        guard value.revision >= revision else { return }
+    @discardableResult
+    private func accept(_ value: AppShortcutList, instanceID: String?) -> Bool {
+        // 收藏版本只在同一个后端实例内递增，恢复旧配置后，新实例的版本可能更小。
+        guard instanceID != confirmedInstanceID || value.revision >= revision else { return false }
+        confirmedInstanceID = instanceID
         if items != value.items { items = value.items }
         revision = value.revision
         isLoaded = true
+        return true
     }
 }
 

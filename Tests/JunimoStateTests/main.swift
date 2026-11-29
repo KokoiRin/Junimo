@@ -250,7 +250,7 @@ final class FakeShortcutsBackend: AppShortcutsBackend {
         }
         return value
     }
-    func saveAppShortcuts(_ items: [AppShortcut], revision: UInt64) async throws -> AppShortcutList {
+    func saveAppShortcuts(_ items: [AppShortcut], revision: UInt64, instanceID: String?) async throws -> AppShortcutList {
         if failSave { throw AppShortcutError.message("磁盘不可写") }
         guard revision == value.revision else { throw AppShortcutError.conflict }
         value = AppShortcutList(items: items, revision: value.revision + 1)
@@ -425,7 +425,40 @@ func testShellStateSkipsRedundantPublishWhenPayloadUnchanged() async {
     }
 }
 
+private final class InterruptedLongPoll: ShellBackendClient {
+    var supportsLongPolling: Bool { true }
+    private var revision: UInt64 = 0
+    private var interrupted = false
+
+    func start() async throws {}
+    func stop() {}
+    func loadState() async throws -> SurfaceState {
+        revision += 1
+        return SurfaceState(revision: revision, grok: CodexUsageSnapshot(isAppRunning: true))
+    }
+    func waitForStateChange() async throws -> SurfaceState? {
+        if !interrupted {
+            interrupted = true
+            throw URLError(.networkConnectionLost)
+        }
+        try await Task.sleep(nanoseconds: 30_000_000_000)
+        return nil
+    }
+}
+
+// Grok 一直开着，长轮询断开一次且后端没有新变化时，重新读取完整快照也能让圆环恢复。
+@MainActor
+func testLongPollRecoveryRestoresPresence() async {
+    let state = ShellState(backend: InterruptedLongPoll(), pollIntervalNanoseconds: 1_000_000)
+    state.start()
+    defer { state.stop() }
+    await waitUntil("重连后应该恢复 Grok 圆环") {
+        state.surfaceState.revision == 2 && state.surfaceState.showsGrok
+    }
+}
+
 Task { @MainActor in
+    await testLongPollRecoveryRestoresPresence()
     await testAppShortcutsRefreshAndRejectStaleEdits()
     await testAppShortcutsIgnoreReadOlderThanSave()
     await testAppShortcutsKeepConfirmedStateOnFailure()

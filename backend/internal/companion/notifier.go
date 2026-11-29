@@ -43,26 +43,18 @@ func (n *changeNotifier) Wait(ctx context.Context, shutdown <-chan struct{}, aft
 	n.mu.Unlock()
 
 	if timeout <= 0 {
-		return n.Version(), false
+		return after, false
 	}
 	timer := time.NewTimer(timeout)
-	defer func() {
-		if !timer.Stop() {
-			select {
-			case <-timer.C:
-			default:
-			}
-		}
-	}()
-
+	defer timer.Stop()
 	select {
 	case <-ch:
-		return n.Version(), true
 	case <-timer.C:
-		return n.Version(), false
 	case <-ctx.Done():
-		return n.Version(), false
+		return after, false
 	case <-shutdown:
-		return n.Version(), false
+		return after, false
 	}
+	version := n.Version()
+	return version, version != after
 }

@@ -2,6 +2,7 @@ package quota
 
 import (
 	"context"
+	"errors"
 	"sync"
 	"time"
 )
@@ -58,7 +59,7 @@ func (monitor *Monitor) Snapshot() Snapshot {
 func (monitor *Monitor) Refresh(ctx context.Context) {
 	snapshot, err := monitor.querier.Query(ctx)
 	if err != nil {
-		if ctx.Err() != nil {
+		if errors.Is(ctx.Err(), context.Canceled) {
 			return
 		}
 		snapshot = Snapshot{Status: StatusUnavailable, Message: err.Error()}

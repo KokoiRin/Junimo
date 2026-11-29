@@ -17,6 +17,15 @@ func expect(_ condition: @autoclosure () -> Bool, _ message: String) throws {
     }
 }
 
+@MainActor
+func waitForShortcuts(_ store: AppShortcutsStore, matching expected: AppShortcutList) async throws {
+    for _ in 0..<100 {
+        if store.isLoaded, store.revision == expected.revision, store.items == expected.items { return }
+        try await Task.sleep(nanoseconds: 20_000_000)
+    }
+    throw ContractTestError.failed("收藏列表未同步到版本 \(expected.revision)")
+}
+
 guard CommandLine.arguments.count == 2 else {
     fail("expected the junimo-backend executable path")
 }
@@ -112,6 +121,27 @@ Task {
         _ = try await backend.loadState()
         let restored = try await backend.loadAppShortcuts()
         try expect(restored.items == saved, "backend restart should preserve app order")
+
+        // 后端停止后用旧备份替换收藏文件，重启后应用栏应读到较低版本，从该版本继续收更新并拒绝旧实例的写入。
+        let store = await AppShortcutsStore(backend: backend, refreshIntervalNanoseconds: 20_000_000)
+        await store.start()
+        try await waitForShortcuts(store, matching: restored)
+        let oldInstanceID = backend.shortcutsInstanceID
+        backend.stop()
+        let backup = AppShortcutList(items: imported.items, revision: imported.revision)
+        let backupURL = directory.appendingPathComponent("app-shortcuts.json")
+        try JSONEncoder().encode(backup).write(to: backupURL, options: .atomic)
+        try await backend.start()
+        _ = try await backend.loadState()
+        try await waitForShortcuts(store, matching: backup)
+        try expect(oldInstanceID != backend.shortcutsInstanceID, "重启应使用新实例标识")
+        var rejectedOldInstanceWrite = false
+        do { _ = try await backend.saveAppShortcuts([], revision: backup.revision, instanceID: oldInstanceID) }
+        catch AppShortcutError.conflict { rejectedOldInstanceWrite = true }
+        try expect(rejectedOldInstanceWrite, "版本号相同也不能用旧实例覆盖恢复后的收藏")
+        let afterRestore = try await backend.saveAppShortcuts(saved, revision: backup.revision)
+        try await waitForShortcuts(store, matching: afterRestore)
+        await store.stop()
 
         backend.stop()
         print("Junimo Swift-Go v7 contract tests passed")

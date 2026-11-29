@@ -78,6 +78,7 @@ public final class ShellState: ObservableObject {
     // 后端启动失败或运行中途退出时按退避间隔自动重连，避免外壳永久停留在 loading 或失联状态。
     private func runLifecycle() async {
         var connected = false
+        var needsSnapshot = true
         var retryDelay = retryDelayNanoseconds
         let maxRetryDelay = max(retryDelayNanoseconds, 15_000_000_000)
 
@@ -98,16 +99,18 @@ public final class ShellState: ObservableObject {
             }
 
             do {
-                if backend.supportsLongPolling {
-                    if let snapshot = try await backend.waitForStateChange() {
-                        accept(snapshot)
-                    }
-                } else {
+                if needsSnapshot || !backend.supportsLongPolling {
                     accept(try await backend.loadState())
+                    needsSnapshot = false
+                } else if let snapshot = try await backend.waitForStateChange() {
+                    accept(snapshot)
+                }
+                if !backend.supportsLongPolling {
                     try? await Task.sleep(nanoseconds: pollIntervalNanoseconds)
                 }
             } catch {
                 guard !Task.isCancelled else { return }
+                needsSnapshot = true
                 clearTransientWorkingState()
                 if shouldRestartBackend(after: error) {
                     backend.stop()

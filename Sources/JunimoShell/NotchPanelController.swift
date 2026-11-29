@@ -58,9 +58,11 @@ final class NotchPanelController {
         panel.ignoresMouseEvents = false
         panel.animationBehavior = .none
         panel.level = topWindowLevel
-        panel.contentView = NotchHostingView(
+        let hostingView = NotchHostingView(
             rootView: JunimoSurfaceView(state: state, quickLaunchStore: quickLaunchStore)
         )
+        hostingView.sizingOptions = []
+        panel.contentView = hostingView
         panel.contentView?.menu = menu
 
         state.expansionDidChange = { [weak self] expanded in
@@ -71,10 +73,22 @@ final class NotchPanelController {
         laneObservation = state.$surfaceState
             .map { JunimoPanelLayout.collapsedCapsuleLaneWidth(showsCodex: $0.showsCodex, showsGrok: $0.showsGrok, showsAntigravity: $0.showsAntigravity) }
             .removeDuplicates()
-            .sink { [weak self] width in
-                guard let self, laneWidth != width else { return }
-                laneWidth = width
-                if !state.isExpanded { resize(expanded: false) }
+            .sink { [weak self] _ in
+                // @Published 在 willSet 投递；延后到主线程下一轮，等 surfaceState 赋值完成再同步调整窗口与视图。
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    let current = self.state.surfaceState
+                    let width = JunimoPanelLayout.collapsedCapsuleLaneWidth(
+                        showsCodex: current.showsCodex,
+                        showsGrok: current.showsGrok,
+                        showsAntigravity: current.showsAntigravity
+                    )
+                    guard self.laneWidth != width else { return }
+                    self.laneWidth = width
+                    if !self.state.isExpanded {
+                        self.resize(expanded: false)
+                    }
+                }
             }
 
         screenChangeObserver = NotificationCenter.default.addObserver(
@@ -135,6 +149,8 @@ final class NotchPanelController {
         let frame = panelFrame(on: screen, expanded: expanded)
         panel.level = topWindowLevel
         panel.setFrame(frame, display: true, animate: false)
+        panel.contentView?.needsLayout = true
+        panel.contentView?.layoutSubtreeIfNeeded()
     }
 
     private func panelFrame(on screen: NSScreen, expanded: Bool) -> NSRect {

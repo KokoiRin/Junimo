@@ -183,7 +183,7 @@ final class VisualShortcutsBackend: AppShortcutsBackend {
     ]
     var revision: UInt64 = 1
     func loadAppShortcuts() async throws -> AppShortcutList { AppShortcutList(items: items, revision: revision) }
-    func saveAppShortcuts(_ items: [AppShortcut], revision: UInt64) async throws -> AppShortcutList {
+    func saveAppShortcuts(_ items: [AppShortcut], revision: UInt64, instanceID: String?) async throws -> AppShortcutList {
         guard revision == self.revision else { throw AppShortcutError.conflict }
         self.items = items
         self.revision += 1

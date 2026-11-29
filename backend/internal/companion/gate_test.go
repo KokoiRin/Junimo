@@ -16,6 +16,7 @@ func TestAgentGateStartsPausesAndSerializesRestarts(t *testing.T) {
 	var closes atomic.Int32
 	var activeWorkers atomic.Int32
 	var pausedCalls atomic.Int32
+	var working atomic.Bool
 	started := make(chan struct{}, 4)
 	closed := make(chan struct{}, 4)
 
@@ -27,10 +28,12 @@ func TestAgentGateStartsPausesAndSerializesRestarts(t *testing.T) {
 		started <- struct{}{}
 		<-runCtx.Done()
 		time.Sleep(15 * time.Millisecond)
+		working.Store(true) // 模拟暂停前已经读到、在退出时才写回的工作态。
 		activeWorkers.Add(-1)
 		closes.Add(1)
 		closed <- struct{}{}
 	}, func() {
+		working.Store(false)
 		pausedCalls.Add(1)
 	})
 
@@ -47,11 +50,14 @@ func TestAgentGateStartsPausesAndSerializesRestarts(t *testing.T) {
 	}
 
 	gate.SetActive(false)
+	if working.Load() || closes.Load() != 1 {
+		t.Fatal("退出后旧扫描不能再覆盖空闲状态")
+	}
 	if pausedCalls.Load() != 1 {
 		t.Fatalf("pausedCalls = %d, want 1", pausedCalls.Load())
 	}
 
-	// 在上一轮尚未完全结束时立刻重新激活，必须等旧 worker 释放完毕后再启动新 worker。
+	// 暂停后立刻重新激活，必须等旧 worker 释放完毕后再启动新 worker。
 	gate.SetActive(true)
 	select {
 	case <-closed:

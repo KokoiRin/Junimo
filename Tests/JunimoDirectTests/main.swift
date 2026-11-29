@@ -28,6 +28,21 @@ let stateJSON = """
   }
 }
 """
+
+// 旧后端没有游标时保留定时刷新，损坏的新快照不能启用长轮询，读到带版本的完整快照后才切换。
+let pollingClient = GoBackendClient()
+let fixtureURL = URL(fileURLWithPath: "/state")
+func stateResponse(version: String?) -> HTTPURLResponse {
+    let fields = version.map { ["X-Junimo-State-Version": $0] }
+    return HTTPURLResponse(url: fixtureURL, statusCode: 200, httpVersion: "HTTP/1.1", headerFields: fields)!
+}
+_ = try pollingClient.decodeState(Data(stateJSON.utf8), response: stateResponse(version: nil))
+expect(!pollingClient.supportsLongPolling, "旧版 v7 应继续定时刷新")
+_ = try? pollingClient.decodeState(Data(), response: stateResponse(version: "2"))
+expect(!pollingClient.supportsLongPolling, "没有解码成功的版本不能当作游标")
+_ = try pollingClient.decodeState(Data(stateJSON.utf8), response: stateResponse(version: "2"))
+expect(pollingClient.supportsLongPolling, "带版本的快照应启用长轮询")
+
 let state = try JSONDecoder().decode(SurfaceState.self, from: Data(stateJSON.utf8))
 expect(state.grok.status == .unavailable, "Grok availability should remain independent")
 expect(state.revision == 7, "State should preserve backend revision")

@@ -70,7 +70,7 @@ func (session *Session) ensureStartedLocked(ctx context.Context) error {
 		_ = stdin.Close()
 		return err
 	}
-	command.Stderr = io.Discard
+	// 保持 Stderr 为 nil，os/exec 会直接连接空设备。子进程继承管道时，Wait 可能一直等到它退出。
 	if err := command.Start(); err != nil {
 		_ = stdin.Close()
 		return err
