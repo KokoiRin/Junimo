@@ -25,6 +25,7 @@ type workingDBStamp struct {
 	db            workingFileStamp
 	wal           workingFileStamp
 	changeCounter uint32
+	shmHeader     [48]byte
 }
 
 type workingCache struct {
@@ -38,6 +39,9 @@ type workingCache struct {
 // 独立 app-server 会把其他进程正在执行的 turn 投影为 interrupted。
 // 只对有活跃写入者的会话查询最新一轮，避免崩溃遗留的 inProgress 记录点亮圆环。
 func (client *Client) IsWorking(ctx context.Context) bool {
+	if client.desktopWork != nil && client.desktopWork.home != "" && client.desktopWork.working(time.Now()) {
+		return true
+	}
 	home := os.Getenv("CODEX_HOME")
 	if home == "" {
 		userHome, err := os.UserHomeDir()
@@ -112,7 +116,7 @@ func (client *Client) invalidateWorkingCache() {
 	client.workingMu.Unlock()
 }
 
-// readWorkingDBStamp 读取数据库文件元信息、WAL 变化以及 SQLite 文件头变更计数器，避免无变化时重复派生 sqlite3。
+// readWorkingDBStamp 读取数据库元信息、WAL 元信息、SQLite 变更计数器及 -shm WAL 索引头，避免 WAL 复用帧或 mmap 更新被漏检。
 func readWorkingDBStamp(dbPath string) (workingDBStamp, bool) {
 	info, err := os.Stat(dbPath)
 	if err != nil {
@@ -130,6 +134,10 @@ func readWorkingDBStamp(dbPath string) (workingDBStamp, bool) {
 			stamp.changeCounter = binary.BigEndian.Uint32(header[:])
 		}
 		_ = file.Close()
+	}
+	if shmFile, err := os.Open(dbPath + "-shm"); err == nil {
+		_, _ = shmFile.ReadAt(stamp.shmHeader[:], 0)
+		_ = shmFile.Close()
 	}
 	return stamp, true
 }

@@ -2,6 +2,7 @@ package codexactivity
 
 import (
 	"context"
+	"os"
 	"sync"
 
 	"junimo/backend/internal/codexappserver"
@@ -14,15 +15,18 @@ type Client struct {
 	mu           sync.Mutex
 	session      *codexappserver.Session
 	cache        map[string]Thread
+	desktopWork  *workRoutes
 	workingMu    sync.Mutex
 	workingCache workingCache
 }
 
 // NewClient 创建延迟启动的活动读取客户端。
 func NewClient(executable string) *Client {
+	home, _ := os.UserHomeDir()
 	return &Client{
-		session: codexappserver.NewSession(executable),
-		cache:   make(map[string]Thread),
+		desktopWork: &workRoutes{home: home},
+		session:     codexappserver.NewSession(executable),
+		cache:       make(map[string]Thread),
 	}
 }
 

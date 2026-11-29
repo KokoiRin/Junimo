@@ -83,6 +83,40 @@ func TestMonitorPublishesNewCompletedTurn(t *testing.T) {
 	}
 }
 
+// 启动前刚完成的任务延迟可见时保持静默，启动后完成并晚于一次成功扫描出现的任务仍应在有效期内提醒一次。
+func TestMonitorAcceptsLateCompletionAfterBaseline(t *testing.T) {
+	ctx := context.Background()
+	current := int64(100)
+	scanner := &fakeScanner{}
+	monitor := testMonitorAt(scanner, &current)
+	monitor.Refresh(ctx)
+
+	current = 104
+	old := completedThread("old", "old-turn", "启动前完成", 99)
+	scanner.set([]Thread{old}, nil)
+	monitor.Refresh(ctx)
+	if monitor.Snapshot().CompletionEvent != nil {
+		t.Fatal("首次扫描时尚不可见的启动前任务不应补发")
+	}
+
+	current = 107
+	late := completedThread("chat", "late-turn", "延迟落盘", 103)
+	scanner.set([]Thread{old, late}, nil)
+	monitor.Refresh(ctx)
+	event := monitor.Snapshot().CompletionEvent
+	if event == nil || event.ID != "late-turn" || event.NotifyUntil != 118 {
+		t.Fatalf("延迟可见的完成事件 = %#v，预期 late-turn 在第 118 秒过期", event)
+	}
+
+	republished := false
+	monitor.SetOnChange(func() { republished = true })
+	current = 108
+	monitor.Refresh(ctx)
+	if republished {
+		t.Fatal("再次读到同一完成记录不应发布新快照")
+	}
+}
+
 // 会话没有名称时完成提醒应依次使用预览文本和通用标题，避免通知出现空白内容。
 func TestMonitorUsesReadableFallbackTitles(t *testing.T) {
 	tests := []struct {

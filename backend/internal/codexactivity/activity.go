@@ -3,6 +3,7 @@ package codexactivity
 
 import (
 	"context"
+	"errors"
 	"slices"
 	"sort"
 	"strings"
@@ -71,15 +72,15 @@ type scanner interface {
 
 // Monitor 负责启动基线、完成去重与适配器错误隔离。
 type Monitor struct {
-	mu                   sync.RWMutex
-	scanner              scanner
-	now                  func() time.Time
-	initialized          bool
-	lastSuccessfulScanAt int64
-	seen                 map[string]struct{}
-	pending              []CompletionEvent
-	snapshot             Snapshot
-	onChange             func()
+	mu                 sync.RWMutex
+	scanner            scanner
+	now                func() time.Time
+	initialized        bool
+	completionBaseline int64
+	seen               map[string]struct{}
+	pending            []CompletionEvent
+	snapshot           Snapshot
+	onChange           func()
 }
 
 // NewMonitor 创建尚未完成首次基线扫描的活动监控器。
@@ -101,9 +102,13 @@ func (monitor *Monitor) SetOnChange(fn func()) {
 
 // SetIdle 在目标应用退出并暂停轮询时清除残留的运行态标记。
 func (monitor *Monitor) SetIdle() {
+	monitor.setWorking(false)
+}
+
+func (monitor *Monitor) setWorking(working bool) {
 	monitor.mu.Lock()
-	changed := monitor.snapshot.IsWorking
-	monitor.snapshot.IsWorking = false
+	changed := monitor.snapshot.IsWorking != working
+	monitor.snapshot.IsWorking = working
 	onChange := monitor.onChange
 	monitor.mu.Unlock()
 	if changed && onChange != nil {
@@ -125,9 +130,15 @@ func (monitor *Monitor) Snapshot() Snapshot {
 
 // Refresh 扫描新完成 turn；首次成功只建立基线，避免启动时重放历史通知。
 func (monitor *Monitor) Refresh(ctx context.Context) {
+	// 本地工作态已可读时先更新圆环，历史任务列表可能要等 app-server 超时。
 	working := monitor.scanner.IsWorking(ctx)
+	if errors.Is(ctx.Err(), context.Canceled) {
+		return
+	}
+	monitor.setWorking(working)
+	scanStartedAt := monitor.now().Unix()
 	threads, err := monitor.scanner.Scan(ctx)
-	if err != nil && ctx.Err() != nil {
+	if errors.Is(ctx.Err(), context.Canceled) {
 		return
 	}
 	now := monitor.now().Unix()
@@ -139,7 +150,6 @@ func (monitor *Monitor) Refresh(ctx context.Context) {
 	}
 	onChange := monitor.onChange
 
-	monitor.snapshot.IsWorking = working
 	if err != nil {
 		monitor.snapshot.Status = StatusUnavailable
 		monitor.snapshot.Message = err.Error()
@@ -157,7 +167,7 @@ func (monitor *Monitor) Refresh(ctx context.Context) {
 			monitor.seen[event.ID] = struct{}{}
 		}
 		monitor.initialized = true
-		monitor.lastSuccessfulScanAt = now
+		monitor.completionBaseline = scanStartedAt
 		monitor.snapshot.Status = StatusAvailable
 		monitor.snapshot.Message = ""
 		changed := !activitySnapshotsEqual(previous, monitor.snapshot)
@@ -174,7 +184,7 @@ func (monitor *Monitor) Refresh(ctx context.Context) {
 		if _, exists := monitor.seen[event.ID]; exists {
 			continue
 		}
-		if !isFreshCompletion(event, monitor.lastSuccessfulScanAt, now) {
+		if !isFreshCompletion(event, now) || event.CompletedAt < monitor.completionBaseline {
 			continue
 		}
 		monitor.pending = append(monitor.pending, event)
@@ -182,7 +192,6 @@ func (monitor *Monitor) Refresh(ctx context.Context) {
 	for _, event := range completed {
 		monitor.seen[event.ID] = struct{}{}
 	}
-	monitor.lastSuccessfulScanAt = now
 	monitor.pending = publishablePendingEvents(monitor.pending, candidates, now)
 	monitor.snapshot.Status = StatusAvailable
 	monitor.snapshot.Message = ""
@@ -217,7 +226,7 @@ func publishablePendingEvents(events, candidates []CompletionEvent, now int64) [
 	}
 	publishable := events[:0]
 	for _, event := range events {
-		if latest[event.ThreadID] == event.ID && isFreshCompletion(event, 0, now) {
+		if latest[event.ThreadID] == event.ID && isFreshCompletion(event, now) {
 			publishable = append(publishable, event)
 		}
 	}
@@ -246,9 +255,9 @@ func latestIdleCompletionEvents(threads []Thread) []CompletionEvent {
 	return events
 }
 
-// isFreshCompletion 只接受上次成功扫描之后刚落盘的完成事实，错误恢复时也不补发过期提醒。
-func isFreshCompletion(event CompletionEvent, lastSuccessfulScanAt int64, now int64) bool {
-	if event.CompletedAt <= 0 || event.CompletedAt < lastSuccessfulScanAt || event.CompletedAt > now {
+// isFreshCompletion 以任务完成时间判断提醒是否过期，允许完成记录晚于实际完成时间被读到。
+func isFreshCompletion(event CompletionEvent, now int64) bool {
+	if event.CompletedAt <= 0 || event.CompletedAt > now {
 		return false
 	}
 	return time.Duration(now-event.CompletedAt)*time.Second <= completionFreshnessWindow
