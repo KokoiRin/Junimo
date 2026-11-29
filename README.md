@@ -41,18 +41,16 @@ cd Junimo
 scripts/run.sh
 ```
 
-`scripts/run.sh` 会构建 Junimo、关闭这个构建目录中的旧实例，然后启动新生成的 App。构建产物位于：
+`scripts/run.sh` 会构建 Junimo、关闭当前用户的旧实例，然后启动开发版。构建产物位于：
 
 ```text
 .build/app/Junimo.app
 ```
 
-如果希望安装到“应用程序”目录：
+从源码安装或更新到“应用程序”目录时，使用同一命令校验签名、替换安装包并启动。Antigravity 的 Stop hook 会继续通过这个固定路径调用新版后端。
 
 ```bash
-scripts/build_app.sh
-ditto .build/app/Junimo.app /Applications/Junimo.app
-open /Applications/Junimo.app
+scripts/run.sh --install
 ```
 
 ### Antigravity 完成提醒

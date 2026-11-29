@@ -2,7 +2,7 @@
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "$0")/../.." && pwd)"
-source "$ROOT_DIR/scripts/runtime.sh"
+source "$ROOT_DIR/scripts/run.sh"
 fixture_dir="$(mktemp -d "${TMPDIR:-/tmp}/junimo-runtime.XXXXXX")"
 trap 'rm -rf "$fixture_dir"' EXIT
 new_app="$fixture_dir/Development Build/Junimo.app"
@@ -86,5 +86,29 @@ reject_runtime
 new_pair
 http_failure=true
 reject_runtime
+
+(
+  # 旧安装仍可用时，签名校验失败应保留旧包，新包通过校验且启动成功后才留下新版本。
+  ensure_junimo_stopped() { :; }
+  ditto() { cp -R "$1" "$2"; }
+  codesign() { [[ "$signature_valid" == true ]]; }
+  start_junimo() { [[ "$(cat "$1/version")" != "$broken_version" ]]; }
+  echo old > "$old_app/version"
+  echo new > "$new_app/version"
+  signature_valid=false
+  broken_version=
+  if install_junimo "$new_app" "$old_app"; then exit 1; fi
+  [[ "$(cat "$old_app/version")" == old ]]
+
+  # 新包通过签名校验但启动失败时，应恢复并尝试启动原安装包。
+  signature_valid=true
+  broken_version=new
+  if install_junimo "$new_app" "$old_app"; then exit 1; fi
+  [[ "$(cat "$old_app/version")" == old ]]
+
+  broken_version=
+  install_junimo "$new_app" "$old_app"
+  [[ "$(cat "$old_app/version")" == new ]]
+)
 
 echo "Junimo runtime regression tests passed"
