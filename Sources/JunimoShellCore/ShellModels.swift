@@ -104,10 +104,14 @@ public struct CodexActivitySnapshot: Codable, Equatable {
 public struct AntigravityCompletion: Codable, Equatable {
     public let id: String
     public let title: String
+    public let stoppedAt: Int64?
+    public let notifyUntil: Int64?
 
-    public init(id: String, title: String) {
+    public init(id: String, title: String, stoppedAt: Int64? = nil, notifyUntil: Int64? = nil) {
         self.id = id
         self.title = title
+        self.stoppedAt = stoppedAt
+        self.notifyUntil = notifyUntil
     }
 }
 

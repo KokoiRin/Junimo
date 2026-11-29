@@ -63,6 +63,9 @@ func TestStopAndSummary(t *testing.T) {
 	if len(events) != 1 || events[0].Title != "Example" {
 		t.Fatalf("eligible events: %+v", events)
 	}
+	if events[0].NotifyUntil-events[0].StoppedAt != 30 {
+		t.Fatalf("完成事件缺少从 Stop 开始的 30 秒有效期：%+v", events)
+	}
 	record("root")
 	if again := read(); len(again) != 1 || again[0].ID != events[0].ID {
 		t.Fatal("duplicate stop changed event identity")
@@ -100,5 +103,98 @@ func TestStopReasons(t *testing.T) {
 		if (len(files) > 0) != tc.want {
 			t.Fatalf("%s: %v", tc.fields, files)
 		}
+	}
+}
+
+// 同一会话的新 Stop 先到、摘要仍指向上一轮时应保持安静；新轮次提交后才发一次，重复 Stop 仍复用同一个 ID。
+func TestStopWaitsForMatchingInputStep(t *testing.T) {
+	s := DesktopSource(t.TempDir())
+	dir := filepath.Join(filepath.Dir(s.db), "brain", "root", ".system_generated", "logs")
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	transcript := "{\"type\":\"USER_INPUT\",\"step_index\":2}\n{\"type\":\"USER_INPUT\",\"step_index\":5}\n"
+	if err := os.WriteFile(filepath.Join(dir, "transcript.jsonl"), []byte(transcript), 0600); err != nil {
+		t.Fatal(err)
+	}
+	sql := func(query string) {
+		t.Helper()
+		if out, err := exec.Command("/usr/bin/sqlite3", "-init", "/dev/null", s.db, query).CombinedOutput(); err != nil {
+			t.Fatalf("%v: %s", err, out)
+		}
+	}
+	sql("CREATE TABLE conversation_summaries(conversation_id,title,status,not_fully_idle,killed,last_user_input_time,last_user_input_step_index,nesting_depth,parent_conversation_id); INSERT INTO conversation_summaries VALUES('root','previous','CASCADE_RUN_STATUS_IDLE',0,0,'2000-01-01',2,0,'')")
+	m := NewMonitor(s)
+	read := func() []Event { m.refresh(t.Context(), time.Now()); return m.Snapshot().Events }
+	stop := func() {
+		if err := s.RecordStop(strings.NewReader(`{"conversationId":"root","fullyIdle":true,"terminationReason":"model_stop"}`)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	read()
+	stop()
+	if events := read(); len(events) != 0 {
+		t.Fatalf("通知错配了上一轮：%+v", events)
+	}
+	sql("UPDATE conversation_summaries SET last_user_input_step_index=5,title='current'")
+	events := read()
+	if len(events) != 1 || events[0].Title != "current" {
+		t.Fatalf("新一轮没有收到正确的提醒：%+v", events)
+	}
+	stop()
+	if again := read(); len(again) != 1 || again[0] != events[0] {
+		t.Fatal("重复信号改变了完成事件")
+	}
+	sql("UPDATE conversation_summaries SET last_user_input_step_index=7")
+	if more := read(); len(more) != 0 {
+		t.Fatal("一个 Stop 被用到了下一轮")
+	}
+}
+
+// 当 Stop 已超过 30 秒时，即使重复写入同轮的标记也不能重新开始计时，同一会话的新一轮仍可正常提醒。
+func TestRepeatedStopDoesNotExtendNotificationDeadline(t *testing.T) {
+	source := DesktopSource(t.TempDir())
+	monitor := NewMonitor(source)
+	start := time.Now().Add(time.Second).Truncate(time.Second)
+	monitor.started = start.Add(-time.Second)
+	row := task{Conversation: "root", Title: "任务", Status: idle, InputStep: 5, InputMillis: start.Add(-time.Minute).UnixMilli()}
+	marker := filepath.Join(source.events, conversationKey(row.Conversation))
+	if err := os.MkdirAll(source.events, 0700); err != nil {
+		t.Fatal(err)
+	}
+	record := func(when time.Time, payload string) {
+		t.Helper()
+		if err := os.WriteFile(marker, []byte(payload), 0600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chtimes(marker, when, when); err != nil {
+			t.Fatal(err)
+		}
+	}
+	monitor.tasks = []task{row}
+	monitor.idleTurns[row.Conversation] = idleObservation{id: row.eventID(), since: start}
+	record(start, `{"inputStep":5}`)
+	first := monitor.recentCompletions(start.Add(time.Second))
+	if len(first) != 1 || first[0].StoppedAt != start.Unix() {
+		t.Fatalf("首次 Stop 应生成事件：%+v", first)
+	}
+
+	later := start.Add(time.Minute)
+	if stale := monitor.recentCompletions(later); len(stale) != 0 {
+		t.Fatalf("过期 Stop 不应重播：%+v", stale)
+	}
+	record(later, `{"inputStep":5}`)
+	if repeated := monitor.recentCompletions(later); len(repeated) != 0 {
+		t.Fatalf("同轮重复 Stop 不应延长提醒有效期：%+v", repeated)
+	}
+
+	row.InputStep = 6
+	row.InputMillis = later.UnixMilli()
+	monitor.tasks = []task{row}
+	monitor.idleTurns[row.Conversation] = idleObservation{id: row.eventID(), since: later}
+	next := later.Add(time.Second)
+	record(next, `{"inputStep":6}`)
+	if events := monitor.recentCompletions(next); len(events) != 1 || events[0].ID == first[0].ID || events[0].StoppedAt != next.Unix() {
+		t.Fatalf("同一会话的新轮次应创建新的提醒：%+v", events)
 	}
 }

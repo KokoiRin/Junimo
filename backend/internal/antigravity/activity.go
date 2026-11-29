@@ -23,6 +23,8 @@ import (
 
 const idle = "CASCADE_RUN_STATUS_IDLE"
 const running = "CASCADE_RUN_STATUS_RUNNING"
+const completionFreshness = 30 * time.Second
+const markerRetention = 24 * time.Hour
 
 type task struct {
 	Conversation string `json:"conversation_id"`
@@ -41,8 +43,10 @@ func (t task) eventID() string {
 }
 
 type Event struct {
-	ID    string `json:"id"`
-	Title string `json:"title"`
+	ID          string `json:"id"`
+	Title       string `json:"title"`
+	StoppedAt   int64  `json:"stoppedAt"`
+	NotifyUntil int64  `json:"notifyUntil"`
 }
 type Snapshot struct {
 	IsAppRunning *bool           `json:"isAppRunning"`
@@ -137,14 +141,17 @@ func (s Source) RecordStop(input io.Reader) error {
 	if err := os.MkdirAll(s.events, 0700); err != nil {
 		return err
 	}
-	f, err := os.OpenFile(marker, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0600)
+	payload := s.markerFor(stop.Conversation)
+	f, err := os.CreateTemp(s.events, ".stop-*")
 	if err != nil {
 		return err
 	}
-	// A one-byte write refreshes mtime even for repeated stops of the same chat.
-	_, err = f.Write([]byte{1})
-	closeErr := f.Close()
-	return errors.Join(err, closeErr)
+	defer os.Remove(f.Name())
+	writeErr := json.NewEncoder(f).Encode(payload)
+	if err := errors.Join(writeErr, f.Close()); err != nil {
+		return err
+	}
+	return os.Rename(f.Name(), marker)
 }
 
 func conversationKey(id string) string {
@@ -152,26 +159,41 @@ func conversationKey(id string) string {
 	return hex.EncodeToString(sum[:])
 }
 
+type idleObservation struct {
+	id    string
+	since time.Time
+}
+
+type matchedStop struct {
+	when      time.Time
+	stoppedAt time.Time
+	id        string
+}
+
 type Monitor struct {
-	source           Source
-	started          time.Time
-	watcher          *processwatch.Watcher
-	version          dbStamp
-	tasks            []task
-	loaded           bool
-	mu               sync.RWMutex
-	snapshot         Snapshot
-	onChange         func()
-	onRunningChange  func(bool)
-	hasNotifiedRun   bool
-	lastNotifiedRun  bool
+	idleTurns       map[string]idleObservation
+	matched         map[string]matchedStop
+	source          Source
+	started         time.Time
+	watcher         *processwatch.Watcher
+	version         dbStamp
+	tasks           []task
+	loaded          bool
+	mu              sync.RWMutex
+	snapshot        Snapshot
+	onChange        func()
+	onRunningChange func(bool)
+	hasNotifiedRun  bool
+	lastNotifiedRun bool
 }
 
 func NewMonitor(source Source) *Monitor {
 	return &Monitor{
-		source:  source,
-		started: time.Now(),
-		watcher: processwatch.New("Antigravity"),
+		source:    source,
+		idleTurns: make(map[string]idleObservation),
+		matched:   make(map[string]matchedStop),
+		started:   time.Now(),
+		watcher:   processwatch.New("Antigravity"),
 	}
 }
 
@@ -200,6 +222,20 @@ func (m *Monitor) refresh(ctx context.Context, now time.Time) {
 	if dbChanged {
 		rows, err := m.source.tasks(ctx, version)
 		m.tasks, m.version, m.loaded = rows, version, err == nil
+		if err == nil {
+			idleTurns := make(map[string]idleObservation)
+			for _, row := range rows {
+				if row.Status != idle || row.Background != 0 || row.Killed != 0 {
+					continue
+				}
+				observed := m.idleTurns[row.Conversation]
+				if id := row.eventID(); observed.id != id {
+					observed = idleObservation{id, now}
+				}
+				idleTurns[row.Conversation] = observed
+			}
+			m.idleTurns = idleTurns
+		}
 	}
 	if m.loaded {
 		snapshot.IsWorking = workingState(m.tasks, snapshot.IsAppRunning)
@@ -276,26 +312,64 @@ func (m *Monitor) recentCompletions(now time.Time) []Event {
 			continue
 		}
 		when := info.ModTime()
-		if now.Sub(when) > 24*time.Hour {
+		if now.Sub(when) > markerRetention {
 			os.Remove(filepath.Join(m.source.events, entry.Name()))
-		} else if !when.Before(m.started) && now.Sub(when) < 30*time.Second {
+		} else if !when.Before(m.started) && !when.After(now) && now.Sub(when) < completionFreshness {
 			recent[entry.Name()] = when
 		}
 	}
+	for key, match := range m.matched {
+		if now.Sub(match.stoppedAt) > markerRetention {
+			delete(m.matched, key)
+		}
+	}
+	if len(recent) == 0 {
+		return nil
+	}
 	var events []Event
-	if len(recent) > 0 {
-		for _, row := range m.tasks {
-			if row.Status != idle || row.Killed != 0 || row.Background != 0 {
+	for _, row := range m.tasks {
+		observed, idle := m.idleTurns[row.Conversation]
+		if !idle {
+			continue
+		}
+		key := conversationKey(row.Conversation)
+		when, ok := recent[key]
+		if !ok || row.InputMillis <= 0 || when.UnixMilli() < row.InputMillis {
+			continue
+		}
+		match := m.matched[key]
+		if !when.Equal(match.when) {
+			marker, ok := readStopMarker(filepath.Join(m.source.events, key), when)
+			if !ok {
 				continue
 			}
-			when, ok := recent[conversationKey(row.Conversation)]
-			if ok && row.InputMillis > 0 && when.UnixMilli() >= row.InputMillis {
-				event := Event{row.eventID(), row.Title}
-				events = append(events, event)
+			if marker.InputStep != nil {
+				if *marker.InputStep != row.InputStep {
+					continue
+				}
+			} else if observed.since.Before(when) && match.id != observed.id {
+				// 旧标记没有轮次号，需要等摘要在 Stop 之后进入空闲。
+				continue
 			}
+			if match.id != observed.id {
+				match = matchedStop{id: observed.id, stoppedAt: when}
+			}
+			match.when = when
+			m.matched[key] = match
 		}
-		sort.Slice(events, func(i, j int) bool { return events[i].ID < events[j].ID })
+		deadline := match.stoppedAt.Add(completionFreshness)
+		if match.id == observed.id && now.Before(deadline) {
+			events = append(events, Event{
+				ID: match.id, Title: row.Title, StoppedAt: match.stoppedAt.Unix(), NotifyUntil: deadline.Unix(),
+			})
+		}
 	}
+	sort.Slice(events, func(i, j int) bool {
+		if events[i].StoppedAt == events[j].StoppedAt {
+			return events[i].ID < events[j].ID
+		}
+		return events[i].StoppedAt < events[j].StoppedAt
+	})
 	return events
 }
 

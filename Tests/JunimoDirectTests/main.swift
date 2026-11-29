@@ -103,6 +103,13 @@ expect(gravityGate.observe([g1, g2]).isEmpty, "Previously delivered Antigravity 
 expect(gravityGate.observe([g3]) == [g3], "New Antigravity events should fire and evict oldest beyond capacity")
 expect(gravityGate.observe([g1]) == [g1], "Evicted IDs should no longer be retained in memory")
 
+// 晚于 Stop 有效期才收到的 Antigravity 完成事件应静默，同批仍在有效期内的另一轮可以提醒一次。
+let expiredGravity = AntigravityCompletion(id: "old", title: "旧轮次", stoppedAt: 100, notifyUntil: 130)
+let recentGravity = AntigravityCompletion(id: "new", title: "新轮次", stoppedAt: 125, notifyUntil: 155)
+var timedGravityGate = AntigravityCompletionNotificationGate()
+expect(timedGravityGate.observe([expiredGravity, recentGravity], now: 140) == [recentGravity], "过期事件应从批次中跳过")
+expect(timedGravityGate.observe([recentGravity], now: 141).isEmpty, "仍在有效期内的事件不能重复提醒")
+
 // 完成通知中的有效 Codex 任务 ID 应生成对应任务深链接，无效 ID 则交给应用级回退处理。
 let codexThreadID = "019d1f61-0dd7-7dd1-b6f4-0d64c4c162a1"
 expect(

@@ -38,8 +38,11 @@ public struct AntigravityCompletionNotificationGate {
 
     public init(capacity: Int = 512) { delivered = DeliveredEventIDs(capacity: capacity) }
 
-    public mutating func observe(_ events: [AntigravityCompletion]?) -> [AntigravityCompletion] {
-        let fresh = events?.filter { delivered.record($0.id) } ?? []
+    public mutating func observe(_ events: [AntigravityCompletion]?, now: Int64 = Int64(Date().timeIntervalSince1970)) -> [AntigravityCompletion] {
+        let fresh = events?.filter { event in
+            let firstDelivery = delivered.record(event.id)
+            return firstDelivery && (event.notifyUntil.map { now <= $0 } ?? true)
+        } ?? []
         delivered.trim()
         return fresh
     }

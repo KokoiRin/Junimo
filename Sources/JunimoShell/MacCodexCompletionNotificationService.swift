@@ -15,19 +15,28 @@ final class MacCodexCompletionNotificationService {
     private struct Banner {
         let heading: String
         let title: String
-        var codexEvent: CodexCompletionEvent? = nil
+        let eventID: String
+        let completedAt: Int64?
+        let notifyUntil: Int64?
         let open: () -> Void
+
+        func canDisplay(at now: Int64) -> Bool {
+            notifyUntil.map { now <= $0 } ?? true
+        }
     }
     private var pending: [Banner] = []
 
     func notifyCompletion(_ event: CodexCompletionEvent) {
-        enqueue(Banner(heading: "任务完成", title: event.title, codexEvent: event) { [weak self] in
+        enqueue(Banner(heading: "任务完成", title: event.title, eventID: event.id,
+                       completedAt: event.completedAt, notifyUntil: event.notifyUntil) { [weak self] in
             self?.openCodexTask(threadID: event.threadId)
         })
     }
 
     func notifyAntigravityCompletion(_ event: AntigravityCompletion) {
-        enqueue(Banner(heading: "Antigravity 任务完成", title: event.title) { [weak self] in
+        let now = Int64(Date().timeIntervalSince1970)
+        enqueue(Banner(heading: "Antigravity 任务完成", title: event.title, eventID: event.id,
+                       completedAt: event.stoppedAt, notifyUntil: event.notifyUntil ?? (now + 30)) { [weak self] in
             _ = self?.workspace.openApplication(bundleIdentifier: "com.google.antigravity")
         })
     }
@@ -40,11 +49,11 @@ final class MacCodexCompletionNotificationService {
     private func showNextBanner() {
         guard bannerPanel == nil else { return }
         let now = Int64(Date().timeIntervalSince1970)
-        pending.removeAll { $0.codexEvent?.canNotify(at: now) == false }
+        pending.removeAll { !$0.canDisplay(at: now) }
         guard !pending.isEmpty else { return }
         let banner = pending.removeFirst()
-        if let event = banner.codexEvent {
-            logger.info("Displaying Codex completion \(event.id, privacy: .public)")
+        if let completedAt = banner.completedAt {
+            logger.notice("Displaying \(banner.heading, privacy: .public) event \(banner.eventID, privacy: .public), age \(now - completedAt)s")
         }
         NSSound(named: NSSound.Name("Hero"))?.play()
 
