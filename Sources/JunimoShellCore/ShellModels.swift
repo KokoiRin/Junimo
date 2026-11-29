@@ -9,10 +9,12 @@ public enum CodexUsageStatus: String, Codable, Equatable {
 public struct CodexUsageWindow: Codable, Equatable {
     public var remainingPercent: Int
     public var windowDurationMinutes: Int
+    public var resetsAt: Int64?
 
-    public init(remainingPercent: Int, windowDurationMinutes: Int) {
+    public init(remainingPercent: Int, windowDurationMinutes: Int, resetsAt: Int64? = nil) {
         self.remainingPercent = remainingPercent
         self.windowDurationMinutes = windowDurationMinutes
+        self.resetsAt = resetsAt
     }
 
     fileprivate var compactSummary: String {

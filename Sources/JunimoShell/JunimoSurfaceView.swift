@@ -56,7 +56,7 @@ struct JunimoSurfaceView: View {
                 Spacer()
                 HStack(spacing: 8) {
                     if state.surfaceState.showsCodex {
-                        usageCard("Codex", usage: state.surfaceState.codex, palette: .codex, working: codexWorking)
+                        usageCard("Codex 周额度", usage: codexWeeklyUsage, palette: .codex, working: codexWorking)
                     }
                     if state.surfaceState.showsGrok {
                         usageCard("Grok Bot", usage: state.surfaceState.grok, palette: .grok)
@@ -154,6 +154,14 @@ struct JunimoSurfaceView: View {
     }
 
     private var codexWorking: Bool { state.surfaceState.activity.isWorking == true }
+    private var codexWeeklyUsage: CodexUsageSnapshot {
+        let usage = state.surfaceState.codex
+        // 旧版 v7 后端可能仍在 primary 中返回 5 小时额度。
+        if usage.status == .available && usage.primary?.windowDurationMinutes != 7 * 24 * 60 {
+            return CodexUsageSnapshot(status: .unavailable, message: "未找到 Codex 周额度")
+        }
+        return usage
+    }
 
     private func usageCard(_ name: String, usage: CodexUsageSnapshot, palette: UsageRingPalette, working: Bool = false) -> some View {
         VStack(alignment: .leading, spacing: 5) {
@@ -234,7 +242,7 @@ struct JunimoSurfaceView: View {
     private var agentUsageCapsule: some View {
         HStack(spacing: 8) {
             if state.surfaceState.showsCodex {
-                compactUsage(name: "Codex", usage: state.surfaceState.codex, palette: .codex, working: codexWorking)
+                compactUsage(name: "Codex", usage: codexWeeklyUsage, palette: .codex, working: codexWorking, quotaTitle: "Codex 周额度")
             }
             if state.surfaceState.showsGrok {
                 compactUsage(name: "Grok Bot", usage: state.surfaceState.grok, palette: .grok)
@@ -248,11 +256,12 @@ struct JunimoSurfaceView: View {
         .shadow(color: .black.opacity(0.24), radius: 2)
     }
 
-    private func compactUsage(name: String, usage: CodexUsageSnapshot, palette: UsageRingPalette, working: Bool = false) -> some View {
-        usageRing(usage, palette: palette, working: working)
-            .help(usageHelp(name, usage: usage, working: working))
+    private func compactUsage(name: String, usage: CodexUsageSnapshot, palette: UsageRingPalette, working: Bool = false, quotaTitle: String? = nil) -> some View {
+        let help = usageHelp(quotaTitle ?? name, usage: usage, working: working)
+        return usageRing(usage, palette: palette, working: working)
+            .help(help)
             .accessibilityElement(children: .ignore)
-            .accessibilityLabel("\(name)\(working ? " 正在工作，" : " ")剩余用量 \(usage.compactSummary)")
+            .accessibilityLabel(help)
             .accessibilityIdentifier("usage.\(name)")
     }
 
@@ -290,8 +299,12 @@ struct JunimoSurfaceView: View {
     private static let iso8601Formatter = ISO8601DateFormatter()
 
     private func usageHelp(_ name: String, usage: CodexUsageSnapshot, working: Bool) -> String {
-        var text = "\(name) 剩余用量：\(usage.compactSummary)"
+        var text = "\(name)剩余 \(usage.compactSummary)"
         if working { text += "\n正在工作" }
+        if usage.status == .available, let reset = usage.primary?.resetsAt, reset > 0 {
+            let date = Date(timeIntervalSince1970: TimeInterval(reset))
+            text += "\n重置于 " + date.formatted(date: .abbreviated, time: .shortened)
+        }
         if let message = usage.message { text += "\n" + message }
         if let timestamp = usage.refreshedAt, let date = Self.iso8601Formatter.date(from: timestamp) {
             text += "\n更新于 " + date.formatted(date: .abbreviated, time: .shortened)
@@ -341,7 +354,7 @@ struct UsageRingPalette {
     )
     static let antigravity = UsageRingPalette(
         idle: Color(red: 0.70, green: 0.62, blue: 0.83),
-        workingHead: Color(red: 0.86, green: 0.76, blue: 0.96)
+        workingHead: Color(red: 0.96, green: 0.93, blue: 1.0)
     )
 }
 

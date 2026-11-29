@@ -2,6 +2,7 @@ package codexusage
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -11,37 +12,7 @@ import (
 	"junimo/backend/internal/quota"
 )
 
-// app-server 返回主窗口已用 6%、次窗口已用 1% 时，解析结果应为 available，并分别给出 5 小时剩余 94% 和 7 天剩余 99%。
-func TestParseRateLimitsReturnsRemainingUsageWindows(t *testing.T) {
-	response := []byte(`{
-		"id": 1,
-		"result": {
-			"rateLimits": {
-				"primary": {"usedPercent": 6, "windowDurationMins": 300, "resetsAt": 1783655023},
-				"secondary": {"usedPercent": 1, "windowDurationMins": 10080, "resetsAt": 1784241823}
-			}
-		}
-	}`)
-
-	snapshot, err := ParseRateLimits(response)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if snapshot.Status != quota.StatusAvailable {
-		t.Fatalf("status = %q, want %q", snapshot.Status, quota.StatusAvailable)
-	}
-	if snapshot.Primary == nil || snapshot.Primary.RemainingPercent != 94 {
-		t.Fatalf("primary = %#v, want 94%% remaining", snapshot.Primary)
-	}
-	if snapshot.Primary.WindowDurationMinutes != 300 {
-		t.Fatalf("primary duration = %d, want 300", snapshot.Primary.WindowDurationMinutes)
-	}
-	if snapshot.Secondary == nil || snapshot.Secondary.RemainingPercent != 99 {
-		t.Fatalf("secondary = %#v, want 99%% remaining", snapshot.Secondary)
-	}
-}
-
-// 连续两次查询额度时应复用同一个 app-server 进程并映射出剩余 94% 与合法 RFC3339 时间，而不是每次查询都重新拉起子进程。
+// 连续两次查询额度时应复用同一个 app-server 进程并分别得到周额度 99% 和 88%，同时提供合法的刷新时间。
 func TestClientReusesPersistentSessionAcrossQueries(t *testing.T) {
 	dir := t.TempDir()
 	startsFile := filepath.Join(dir, "starts.log")
@@ -57,7 +28,7 @@ while IFS= read -r line; do
 	      printf '%s\n' '{"id":1,"result":{"rateLimits":{"primary":{"usedPercent":6,"windowDurationMins":300,"resetsAt":1783655023},"secondary":{"usedPercent":1,"windowDurationMins":10080,"resetsAt":1784241823}}}}'
 	      ;;
 	  *'"id":2'*'account/rateLimits/read'*)
-	      printf '%s\n' '{"id":2,"result":{"rateLimits":{"primary":{"usedPercent":12,"windowDurationMins":300,"resetsAt":1783655023}}}}'
+	      printf '%s\n' '{"id":2,"result":{"rateLimits":{"primary":{"usedPercent":12,"windowDurationMins":10080,"resetsAt":1783655023}}}}'
 	      ;;
 	esac
 done
@@ -75,8 +46,8 @@ done
 	if err != nil {
 		t.Fatal(err)
 	}
-	if first.Primary == nil || first.Primary.RemainingPercent != 94 {
-		t.Fatalf("first primary = %#v, want 94%% remaining", first.Primary)
+	if first.Primary == nil || first.Primary.RemainingPercent != 99 {
+		t.Fatalf("first primary = %#v, want 99%% remaining", first.Primary)
 	}
 	if _, err := time.Parse(time.RFC3339, first.RefreshedAt); err != nil {
 		t.Fatalf("refreshedAt = %q, want RFC3339 timestamp: %v", first.RefreshedAt, err)
@@ -100,36 +71,30 @@ done
 	}
 }
 
-// app-server 异常返回已用 105% 和 -5% 时，剩余量应分别限制为 0% 和 100%，避免越界数字进入 Swift UI。
+// 周窗口异常返回已用 105% 或 -5% 时，剩余量应分别限制在 0% 和 100%。
 func TestParseRateLimitsClampsUnexpectedPercentages(t *testing.T) {
-	response := []byte(`{
-		"id": 1,
-		"result": {"rateLimits": {
-			"primary": {"usedPercent": 105, "windowDurationMins": 300},
-			"secondary": {"usedPercent": -5, "windowDurationMins": 10080}
-		}}
-	}`)
-
-	snapshot, err := ParseRateLimits(response)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if snapshot.Primary.RemainingPercent != 0 {
-		t.Fatalf("primary remaining = %d, want 0", snapshot.Primary.RemainingPercent)
-	}
-	if snapshot.Secondary.RemainingPercent != 100 {
-		t.Fatalf("secondary remaining = %d, want 100", snapshot.Secondary.RemainingPercent)
+	for _, test := range []struct{ used, remaining int }{{105, 0}, {-5, 100}} {
+		response := []byte(fmt.Sprintf(`{"result":{"rateLimits":{"primary":{"usedPercent":%d,"windowDurationMins":10080}}}}`, test.used))
+		snapshot, err := ParseRateLimits(response)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if snapshot.Primary == nil || snapshot.Primary.RemainingPercent != test.remaining {
+			t.Fatalf("已用 %d%% 时得到 %#v，预期剩余 %d%%", test.used, snapshot.Primary, test.remaining)
+		}
 	}
 }
 
-// 输入分别为截断 JSON 和只有次窗口的响应时，解析都应返回错误，不能把缺失主窗口的数据标记为 available。
+// 输入为截断 JSON、只有其他额度桶、只有 5 小时额度或周窗口缺少用量时，解析应返回错误，界面不会得到伪造的满额状态。
 func TestParseRateLimitsRejectsMalformedOrIncompleteResponses(t *testing.T) {
 	tests := []struct {
 		name     string
 		response string
 	}{
 		{name: "malformed JSON", response: `{"result":`},
-		{name: "missing primary window", response: `{"result":{"rateLimits":{"secondary":{"usedPercent":1}}}}`},
+		{name: "missing usage", response: `{"result":{"rateLimits":{"secondary":{"usedPercent":null,"windowDurationMins":10080}}}}`},
+		{name: "short window only", response: `{"result":{"rateLimits":{"primary":{"usedPercent":0,"windowDurationMins":300}}}}`},
+		{name: "missing Codex bucket", response: `{"result":{"rateLimits":{"limitId":"other","primary":{"usedPercent":0}}}}`},
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
@@ -140,11 +105,41 @@ func TestParseRateLimitsRejectsMalformedOrIncompleteResponses(t *testing.T) {
 	}
 }
 
-// 响应只包含已用 25% 的主窗口且带重置时间时，应得到剩余 75%、保留 resetsAt，并允许 secondary 为 nil。
+// Codex 通用桶的 5 小时额度为满额、周额度已耗尽时，只应显示已耗尽的周额度，即使默认桶来自另一条限额。
+func TestParseRateLimitsSelectsExhaustedWeeklyWindow(t *testing.T) {
+	response := []byte(`{"result":{
+		"rateLimits":{"limitId":"other","primary":{"usedPercent":80}},
+		"rateLimitsByLimitId":{"codex":{"primary":{"usedPercent":0,"windowDurationMins":300},
+			"secondary":{"usedPercent":100,"windowDurationMins":10080,"resetsAt":1784241823}}}
+	}}`)
+	snapshot, err := ParseRateLimits(response)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if snapshot.Status != quota.StatusAvailable || snapshot.Primary == nil || snapshot.Primary.RemainingPercent != 0 ||
+		snapshot.Primary.WindowDurationMinutes != 10080 || snapshot.Primary.ResetsAt != 1784241823 || snapshot.Secondary != nil {
+		t.Fatalf("snapshot = %#v，预期只展示周额度 0%% 和重置时间", snapshot)
+	}
+}
+
+// 套餐只返回有效周窗口、主窗口用量为空时，圆环应显示实际的周额度。
+func TestParseRateLimitsSupportsSecondaryOnly(t *testing.T) {
+	response := []byte(`{"result":{"rateLimits":{"primary":{"usedPercent":null},
+		"secondary":{"usedPercent":20,"windowDurationMins":10080}}}}`)
+	snapshot, err := ParseRateLimits(response)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if snapshot.Primary == nil || snapshot.Primary.RemainingPercent != 80 {
+		t.Fatalf("snapshot = %#v，预期仅展示周额度 80%%", snapshot)
+	}
+}
+
+// 周额度是唯一的主窗口且已用 25% 时，应得到剩余 75% 和准确的重置时间。
 func TestParseRateLimitsAllowsMissingSecondaryAndPreservesResetTime(t *testing.T) {
 	response := []byte(`{
 		"result": {"rateLimits": {
-			"primary": {"usedPercent": 25, "windowDurationMins": 300, "resetsAt": 1783655023}
+			"primary": {"usedPercent": 25, "windowDurationMins": 10080, "resetsAt": 1783655023}
 		}}
 	}`)
 

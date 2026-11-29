@@ -10,7 +10,7 @@ import (
 )
 
 type rateLimitWindow struct {
-	UsedPercent        int   `json:"usedPercent"`
+	UsedPercent        *int  `json:"usedPercent"`
 	WindowDurationMins int   `json:"windowDurationMins"`
 	ResetsAt           int64 `json:"resetsAt"`
 }
@@ -20,10 +20,14 @@ type rateLimitsResponse struct {
 }
 
 type rateLimitsResult struct {
-	RateLimits struct {
-		Primary   *rateLimitWindow `json:"primary"`
-		Secondary *rateLimitWindow `json:"secondary"`
-	} `json:"rateLimits"`
+	RateLimits          rateLimitBucket            `json:"rateLimits"`
+	RateLimitsByLimitID map[string]rateLimitBucket `json:"rateLimitsByLimitId"`
+}
+
+type rateLimitBucket struct {
+	LimitID   string           `json:"limitId"`
+	Primary   *rateLimitWindow `json:"primary"`
+	Secondary *rateLimitWindow `json:"secondary"`
 }
 
 func ParseRateLimits(data []byte) (quota.Snapshot, error) {
@@ -35,26 +39,24 @@ func ParseRateLimits(data []byte) (quota.Snapshot, error) {
 }
 
 func snapshotFromRateLimits(result rateLimitsResult) (quota.Snapshot, error) {
-	if result.RateLimits.Primary == nil {
-		return quota.Snapshot{}, errors.New("codex rate limit response has no primary window")
+	bucket, found := result.RateLimitsByLimitID["codex"]
+	if !found {
+		bucket = result.RateLimits
+		if bucket.LimitID != "" && bucket.LimitID != "codex" {
+			return quota.Snapshot{}, errors.New("未找到 Codex 通用额度")
+		}
 	}
-	return quota.Snapshot{
-		Status:    quota.StatusAvailable,
-		Primary:   windowSnapshot(result.RateLimits.Primary),
-		Secondary: windowSnapshot(result.RateLimits.Secondary),
-	}, nil
+	const weeklyMinutes = 7 * 24 * 60
+	for _, window := range []*rateLimitWindow{bucket.Primary, bucket.Secondary} {
+		if window != nil && window.WindowDurationMins == weeklyMinutes && window.UsedPercent != nil {
+			return quota.Snapshot{Status: quota.StatusAvailable, Primary: windowSnapshot(window)}, nil
+		}
+	}
+	return quota.Snapshot{}, errors.New("未找到 Codex 周额度")
 }
 
 func windowSnapshot(window *rateLimitWindow) *quota.Window {
-	if window == nil {
-		return nil
-	}
-	remaining := 100 - window.UsedPercent
-	if remaining < 0 {
-		remaining = 0
-	} else if remaining > 100 {
-		remaining = 100
-	}
+	remaining := 100 - min(100, max(0, *window.UsedPercent))
 	return &quota.Window{
 		RemainingPercent:      remaining,
 		WindowDurationMinutes: window.WindowDurationMins,

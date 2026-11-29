@@ -425,9 +425,11 @@ final class UsageVisualBackend: ShellBackendClient {
     let working: Bool
 
     let codexPercent: Int?
+    let codexWindowMinutes: Int
 
-    init(codexOpen: Bool, grokOpen: Bool, appOpen: Bool, working: Bool, codexPercent: Int? = 100) {
+    init(codexOpen: Bool, grokOpen: Bool, appOpen: Bool, working: Bool, codexPercent: Int? = 100, codexWindowMinutes: Int = 10080) {
         self.codexPercent = codexPercent
+        self.codexWindowMinutes = codexWindowMinutes
         self.codexOpen = codexOpen
         self.grokOpen = grokOpen
         self.appOpen = appOpen
@@ -439,7 +441,7 @@ final class UsageVisualBackend: ShellBackendClient {
         SurfaceState(revision: 1,
             antigravity: AntigravitySnapshot(isAppRunning: appOpen, isWorking: working, weeklyQuota: CodexUsageSnapshot(status: .available, primary: CodexUsageWindow(remainingPercent: 92, windowDurationMinutes: 10080))),
             codex: CodexUsageSnapshot(status: codexPercent == nil ? .unavailable : .available,
-                primary: codexPercent.map { CodexUsageWindow(remainingPercent: $0, windowDurationMinutes: 10080) }, isAppRunning: codexOpen),
+                primary: codexPercent.map { CodexUsageWindow(remainingPercent: $0, windowDurationMinutes: codexWindowMinutes) }, isAppRunning: codexOpen),
             grok: CodexUsageSnapshot(status: .available, primary: CodexUsageWindow(remainingPercent: 100, windowDurationMinutes: 10080), isAppRunning: grokOpen),
             activity: CodexActivitySnapshot(status: .available, isWorking: working, completionEvent: CodexCompletionEvent(
                 id: "visual-long-task", threadId: "visual-thread",
@@ -450,8 +452,9 @@ final class UsageVisualBackend: ShellBackendClient {
 
 // Codex（薄荷绿）、Grok Bot（金黄）与 Antigravity（紫）三个圆环均仅在各自运行时显示，未运行时即使已有额度缓存也应隐藏，折叠和展开的表现一致。
 @MainActor
-func testUsageRingsRender(codexOpen: Bool, grokOpen: Bool, appOpen: Bool, working: Bool, codexPercent: Int? = 100) async {
-    let state = ShellState(backend: UsageVisualBackend(codexOpen: codexOpen, grokOpen: grokOpen, appOpen: appOpen, working: working, codexPercent: codexPercent))
+func testUsageRingsRender(codexOpen: Bool, grokOpen: Bool, appOpen: Bool, working: Bool, codexPercent: Int? = 100, codexWindowMinutes: Int = 10080) async {
+    let state = ShellState(backend: UsageVisualBackend(codexOpen: codexOpen, grokOpen: grokOpen, appOpen: appOpen, working: working,
+        codexPercent: codexPercent, codexWindowMinutes: codexWindowMinutes))
     state.start()
     defer { state.stop() }
     for _ in 0..<100 {
@@ -483,13 +486,16 @@ func testUsageRingsRender(codexOpen: Bool, grokOpen: Bool, appOpen: Bool, workin
             }
         }
         if !expanded {
-            guard brightNeutral == 0 else { fail("折叠圆环出现了过亮的白色高光") }
-            if codexOpen && (codexPercent ?? 0) > 0 {
+            if !appOpen || !working {
+                guard brightNeutral == 0 else { fail("Antigravity 空闲或未运行时不应出现近白高光") }
+            }
+            if codexOpen && codexWindowMinutes == 10080 && (codexPercent ?? 0) > 0 {
                 guard mint > 8 else { fail("Codex 薄荷绿弧身不可见") }
                 if !grokOpen && !appOpen {
                     guard working ? highlight >= 2 : highlight == 0 else { fail("Codex 弧头高光异常，浅绿像素 \(highlight)") }
                 }
             } else {
+                guard mint == 0 else { fail("没有剩余额度时不应画出绿色额度弧身") }
                 let showsWorkDot = codexOpen && working
                 guard showsWorkDot == (highlight > 0) else { fail("工作点显示异常，浅绿像素 \(highlight)") }
             }
@@ -504,29 +510,35 @@ func testUsageRingsRender(codexOpen: Bool, grokOpen: Bool, appOpen: Bool, workin
     }
 }
 
-// 半圈绿色工作弧转到相反的两个方向时，亮色应随弧头换边，尾部圆角始终保留弧身的绿色。
+// 绿色和紫色工作弧转到相反方向时，浅绿及近白高光应各自随弧头换边，弧尾保留自己的弧身色。
 @MainActor
 func testOnlyLeadingCapIsHighlighted() {
     let size = CGSize(width: 16, height: 16)
-    for degrees in [0.0, 180.0] {
-        let stroke = RotatingQuotaStroke(fraction: 0.5, palette: .codex, degrees: degrees)
-        let bitmap = render(stroke.frame(width: size.width, height: size.height), size: size)
-        var headPixels = 0
-        var tailPixels = 0
-        for x in 0..<bitmap.pixelsWide {
-            let unitX = (CGFloat(x) + 0.5) / CGFloat(bitmap.pixelsWide)
-            guard unitX < 0.2 || unitX > 0.8 else { continue }
-            for y in 0..<bitmap.pixelsHigh {
-                let unitY = (CGFloat(y) + 0.5) / CGFloat(bitmap.pixelsHigh)
-                guard abs(unitY - 0.5) < 0.08,
-                      let color = bitmap.colorAt(x: x, y: y)?.usingColorSpace(.sRGB),
-                      color.alphaComponent > 0.8, color.redComponent > 0.53,
-                      color.greenComponent > 0.82 else { continue }
-                if (unitX < 0.5) == (degrees == 0) { headPixels += 1 } else { tailPixels += 1 }
+    let palettes: [(name: String, palette: UsageRingPalette, red: CGFloat, green: CGFloat)] = [
+        ("Codex", .codex, 0.53, 0.82),
+        ("Antigravity", .antigravity, 0.91, 0.88)
+    ]
+    for (name, palette, red, green) in palettes {
+        for degrees in [0.0, 180.0] {
+            let stroke = RotatingQuotaStroke(fraction: 0.5, palette: palette, degrees: degrees)
+            let bitmap = render(stroke.frame(width: size.width, height: size.height), size: size)
+            var headPixels = 0
+            var tailPixels = 0
+            for x in 0..<bitmap.pixelsWide {
+                let unitX = (CGFloat(x) + 0.5) / CGFloat(bitmap.pixelsWide)
+                guard unitX < 0.2 || unitX > 0.8 else { continue }
+                for y in 0..<bitmap.pixelsHigh {
+                    let unitY = (CGFloat(y) + 0.5) / CGFloat(bitmap.pixelsHigh)
+                    guard abs(unitY - 0.5) < 0.08,
+                          let color = bitmap.colorAt(x: x, y: y)?.usingColorSpace(.sRGB),
+                          color.alphaComponent > 0.8, color.redComponent > red,
+                          color.greenComponent > green else { continue }
+                    if (unitX < 0.5) == (degrees == 0) { headPixels += 1 } else { tailPixels += 1 }
+                }
             }
-        }
-        guard headPixels > 0 && tailPixels == 0 else {
-            fail("工作弧转到 \(degrees)° 时，弧头有 \(headPixels) 个亮像素，弧尾有 \(tailPixels) 个")
+            guard headPixels > 0 && tailPixels == 0 else {
+                fail("\(name) 工作弧转到 \(degrees)° 时，弧头有 \(headPixels) 个亮像素，弧尾有 \(tailPixels) 个")
+            }
         }
     }
 }
@@ -557,6 +569,10 @@ Task { @MainActor in
     for percent: Int? in [0, nil] {
         await testUsageRingsRender(codexOpen: true, grokOpen: false, appOpen: false, working: true, codexPercent: percent)
         await testUsageRingsRender(codexOpen: true, grokOpen: false, appOpen: false, working: false, codexPercent: percent)
+    }
+    // 若旧后端只提供剩余 100% 的 5 小时额度，界面应显示周额度未知，只有任务运行时显示工作点。
+    for working in [false, true] {
+        await testUsageRingsRender(codexOpen: true, grokOpen: false, appOpen: false, working: working, codexWindowMinutes: 300)
     }
     testSwipePermissionRecovery()
     testCommandSwipeConsumesOneGesture()

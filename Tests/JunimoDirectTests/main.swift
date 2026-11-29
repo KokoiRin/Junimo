@@ -51,6 +51,14 @@ expect(state.activity.status == .available, "State should preserve activity avai
 expect(state.activity.completionEvent?.id == "turn-1", "State should preserve stable turn identity")
 expect(state.activity.completionEvent?.title == "实现轻量 Junimo", "State should preserve the task title")
 
+// 周窗口为零时应显示 0%，并保留周额度的重置时间。
+let weeklyJSON = Data("""
+{"status":"available","primary":{"remainingPercent":0,"windowDurationMinutes":10080,"resetsAt":1784241823}}
+""".utf8)
+let weeklyQuota = try JSONDecoder().decode(CodexUsageSnapshot.self, from: weeklyJSON)
+expect(weeklyQuota.compactSummary == "0%", "耗尽的周额度应显示 0%")
+expect(weeklyQuota.primary?.resetsAt == 1784241823, "应保留周额度重置时间")
+
 // 用量 loading、unavailable 与异常百分比应稳定降级，不得制造看似可信的额度。
 expect(CodexUsageSnapshot(status: .loading).compactSummary == "…", "Loading usage should stay compact")
 expect(CodexUsageSnapshot(status: .unavailable).compactSummary == "—", "Unavailable usage should be explicit")
