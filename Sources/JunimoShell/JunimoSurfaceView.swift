@@ -404,7 +404,8 @@ struct RotatingQuotaStroke: View {
             let start = Angle.degrees(degrees)
             let end = Angle.degrees(degrees + 360 * fraction)
             func point(at angle: Angle) -> CGPoint {
-                CGPoint(x: center.x + radius * cos(angle.radians), y: center.y + radius * sin(angle.radians))
+                let radians = CGFloat(angle.radians)
+                return CGPoint(x: center.x + radius * cos(radians), y: center.y + radius * sin(radians))
             }
             let tip = point(at: end)
             guard fraction > 0 else {

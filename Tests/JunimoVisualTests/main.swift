@@ -1,4 +1,5 @@
 import AppKit
+import ApplicationServices
 import JunimoCore
 import SwiftUI
 
@@ -205,8 +206,11 @@ func testAppBarLayoutAndActiveHighlight() async {
     let defaults = UserDefaults(suiteName: suite)!
     defer { defaults.removePersistentDomain(forName: suite); store.stop() }
     defaults.set("below", forKey: "appBar.placement")
-    let allBundleIDs = Set(store.items.map(\.bundleId))
-    let presentation = AppBarPresentation(defaults: defaults, runningBundleIDsProvider: { allBundleIDs })
+    let applications = store.items.enumerated().map { index, item in
+        AppBarRunningApplication(bundleID: item.bundleId, processID: pid_t(index + 1), isHidden: false)
+    }
+    let presentation = AppBarPresentation(defaults: defaults, runningApplicationsProvider: { applications },
+                                          processesWithoutUsableWindowsProvider: { _ in [] })
     guard defaults.object(forKey: "appBar.placement") == nil else { fail("obsolete placement preference must be removed") }
     presentation.refreshApplications(store.items)
     let output = URL(fileURLWithPath: FileManager.default.currentDirectoryPath).appendingPathComponent(".build/app-bar-previews")
@@ -221,11 +225,6 @@ func testAppBarLayoutAndActiveHighlight() async {
     guard alpha(active, at: CGPoint(x: 0, y: 0), size: size) < 0.15 else { fail("capsule corner must be transparent") }
     guard alpha(active, at: CGPoint(x: size.width / 2, y: size.height / 2), size: size) > 0.9 else { fail("app bar center must be visible") }
     guard active.tiffRepresentation != idle.tiffRepresentation else { fail("frontmost app must have a visible highlight") }
-    // 未启动的收藏应用（如关闭的 Safari）不得出现在应用栏展示列表中。
-    let runningOnly = AppBarPresentation(defaults: defaults, runningBundleIDsProvider: { ["com.apple.finder", "com.google.Chrome"] })
-    guard runningOnly.displayedItems(from: store.items).map(\.bundleId) == ["com.apple.finder", "com.google.Chrome"] else {
-        fail("app bar must only display currently running favorite apps")
-    }
     if let png = active.representation(using: .png, properties: [:]) {
         try? png.write(to: output.appendingPathComponent("right.png"))
     }
@@ -239,16 +238,26 @@ func testAppBarLayoutAndActiveHighlight() async {
     guard !restored.enabled else { fail("shell preferences must survive recreation") }
 }
 
-// 真实独立面板仅在有正在运行的收藏应用时出现，所有收藏退出、展开主面板或关闭开关时隐藏，重新启动或恢复后再次出现。
+// 收藏应用关闭最后一个窗口、隐藏、全部窗口最小化或退出时应退出切换列表，恢复有可用窗口后按原顺序显示，展开主面板、关闭开关或清空收藏时应收起整栏。
 @MainActor
 func testAppBarWindowVisibility() async {
     _ = NSApplication.shared
     NSApp.setActivationPolicy(.accessory)
     let suite = "junimo-window-\(UUID().uuidString)"
     let defaults = UserDefaults(suiteName: suite)!
-    var running: Set<String> = ["com.openai.codex", "com.apple.finder"]
-    let presentation = AppBarPresentation(defaults: defaults, runningBundleIDsProvider: { running })
+    let chrome = AppBarRunningApplication(bundleID: "com.google.Chrome", processID: 101, isHidden: false)
+    let hiddenChrome = AppBarRunningApplication(bundleID: chrome.bundleID, processID: chrome.processID, isHidden: true)
+    let antigravity = AppBarRunningApplication(bundleID: "com.google.antigravity", processID: 102, isHidden: false)
+    var running = [chrome, antigravity]
+    var minimizedByProcess = [chrome.processID: [true, false], antigravity.processID: [false]]
+    let presentation = AppBarPresentation(defaults: defaults, runningApplicationsProvider: { running },
+        processesWithoutUsableWindowsProvider: { candidates in
+            Set(candidates.filter { processID in
+                AppBarPresentation.hasNoUsableWindows(status: .success, windows: minimizedByProcess[processID]) { $0 }
+            })
+        })
     let backend = VisualShortcutsBackend()
+    backend.items.append(AppShortcut(bundleId: antigravity.bundleID, name: "Antigravity"))
     let state = ShellState()
     let controller = AppBarController(
         state: state,
@@ -258,31 +267,58 @@ func testAppBarWindowVisibility() async {
         statusBoundaryProvider: { screen, _ in screen.frame.maxX - 280 }
     )
     defer { controller.stop(); defaults.removePersistentDomain(forName: suite) }
-    func waitFor(_ expected: Bool) async {
-        for _ in 0..<100 {
-            if controller.isVisible == expected { return }
+    func waitFor(_ expected: Bool, bundleIDs: [String], attempts: Int = 100) async {
+        for _ in 0..<attempts {
+            let displayed = presentation.displayedItems(from: controller.store.items).map(\.bundleId)
+            if controller.isVisible == expected && displayed == bundleIDs { return }
             try? await Task.sleep(nanoseconds: 10_000_000)
         }
-        fail("app bar visibility should be \(expected) (items=\(controller.store.items.count), availableWidth=\(presentation.availableWidth), enabled=\(presentation.enabled), expanded=\(state.isExpanded))")
+        fail("expected app bar visibility \(expected) with \(bundleIDs), got \(controller.isVisible) with \(presentation.visibleBundleIDs)")
     }
-    await waitFor(true)
-    // 所有收藏应用退出后，右侧应用栏应自动隐藏，避免展示未启动应用。
+    let both = [chrome.bundleID, antigravity.bundleID]
+    await waitFor(true, bundleIDs: both)
+    let workspaceNotifications = NSWorkspace.shared.notificationCenter
+    minimizedByProcess[chrome.processID] = []
+    await waitFor(true, bundleIDs: [antigravity.bundleID], attempts: 300)
+    minimizedByProcess[chrome.processID] = [false]
+    await waitFor(true, bundleIDs: both, attempts: 300)
+
+    running = [hiddenChrome, antigravity]
+    workspaceNotifications.post(name: NSWorkspace.didHideApplicationNotification, object: NSWorkspace.shared)
+    await waitFor(true, bundleIDs: [antigravity.bundleID])
+    minimizedByProcess[antigravity.processID] = [true]
+    await waitFor(false, bundleIDs: [], attempts: 300)
+    minimizedByProcess[antigravity.processID] = [false]
+    await waitFor(true, bundleIDs: [antigravity.bundleID], attempts: 300)
+    running = [chrome, antigravity]
+    workspaceNotifications.post(name: NSWorkspace.didUnhideApplicationNotification, object: NSWorkspace.shared)
+    await waitFor(true, bundleIDs: both)
+    guard controller.store.items == backend.items else { fail("temporarily hidden favorites must remain saved") }
+
     running = []
-    presentation.refreshApplications(controller.store.items)
-    await waitFor(false)
-    running = ["com.apple.finder"]
-    presentation.refreshApplications(controller.store.items)
-    await waitFor(true)
+    workspaceNotifications.post(name: NSWorkspace.didTerminateApplicationNotification, object: NSWorkspace.shared)
+    await waitFor(false, bundleIDs: [])
+    running = [antigravity]
+    workspaceNotifications.post(name: NSWorkspace.didLaunchApplicationNotification, object: NSWorkspace.shared)
+    await waitFor(true, bundleIDs: [antigravity.bundleID])
     state.pointerEntered()
-    await waitFor(false)
+    await waitFor(false, bundleIDs: [antigravity.bundleID])
     state.pointerExited()
-    await waitFor(true)
+    await waitFor(true, bundleIDs: [antigravity.bundleID])
     presentation.toggle()
-    await waitFor(false)
+    await waitFor(false, bundleIDs: [antigravity.bundleID])
     presentation.toggle()
-    await waitFor(true)
+    await waitFor(true, bundleIDs: [antigravity.bundleID])
     await controller.store.save([], basedOn: controller.store.revision)
-    await waitFor(false)
+    await waitFor(false, bundleIDs: [])
+}
+
+// 辅助功能明确报告没有窗口值时应隐藏收藏，读取失败或应用不支持窗口属性时应保留图标。
+func testAppBarDistinguishesMissingWindowsFromFailedRead() {
+    for (status, expected) in [(AXError.noValue, true), (.cannotComplete, false), (.attributeUnsupported, false)] {
+        let unavailable = AppBarPresentation.hasNoUsableWindows(status: status, windows: [Bool]?.none) { $0 }
+        guard unavailable == expected else { fail("unexpected app visibility for AX status \(status.rawValue)") }
+    }
 }
 
 final class ReopenApplication: NSRunningApplication, @unchecked Sendable {
@@ -587,6 +623,7 @@ Task { @MainActor in
     testCommandSwipeLeavesOtherInputAlone()
     await testApplicationReopenIncludesFrontmostApplication()
     await testAppBarLayoutAndActiveHighlight()
+    testAppBarDistinguishesMissingWindowsFromFailedRead()
     await testAppBarWindowVisibility()
     testExpandedPanelKeepsRoundedCornersTransparent()
     testCompanionRendersVisibleAccentContent()

@@ -71,12 +71,12 @@ final class AppBarController: NSObject {
         store.$items.sink { [weak self] items in
             // @Published 在赋值前投递，布局延后到主线程下一轮以读取已确认列表。
             Task { @MainActor [weak self] in
-                guard let self else { return }
+                guard let self, !self.stopped else { return }
                 self.presentation.refreshApplications(items)
                 self.updateLayout()
             }
         }.store(in: &observations)
-        self.presentation.$enabled.combineLatest(state.$isExpanded, self.presentation.$runningBundleIDs)
+        self.presentation.$enabled.combineLatest(state.$isExpanded, self.presentation.$visibleBundleIDs)
             .sink { [weak self] _ in Task { @MainActor [weak self] in self?.updateLayout() } }
             .store(in: &observations)
         let center = NSWorkspace.shared.notificationCenter
@@ -85,7 +85,8 @@ final class AppBarController: NSObject {
                      NSWorkspace.didUnhideApplicationNotification] {
             workspaceObservers.append(center.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
                 Task { @MainActor [weak self] in
-                    self?.presentation.refreshActiveApplication()
+                    guard let self, !self.stopped else { return }
+                    self.presentation.refreshVisibility(of: self.store.items)
                 }
             })
         }
@@ -94,7 +95,7 @@ final class AppBarController: NSObject {
                      NSWorkspace.activeSpaceDidChangeNotification] {
             workspaceObservers.append(center.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
                 Task { @MainActor [weak self] in
-                    guard let self else { return }
+                    guard let self, !self.stopped else { return }
                     self.presentation.refreshApplications(self.store.items)
                     self.updateLayout()
                 }
@@ -112,7 +113,11 @@ final class AppBarController: NSObject {
             return event
         }
         geometryTimer = Timer.scheduledTimer(withTimeInterval: 2, repeats: true) { [weak self] _ in
-            MainActor.assumeIsolated { self?.updateLayout() }
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                self.presentation.refreshVisibility(of: self.store.items)
+                self.updateLayout()
+            }
         }
         geometryTimer?.tolerance = 0.2
         store.start()
@@ -125,6 +130,7 @@ final class AppBarController: NSObject {
         swipeTask = nil
         geometryTimer?.invalidate()
         geometryTimer = nil
+        presentation.stopWindowProbe()
         store.stop()
         errorTask?.cancel()
         for task in activationTasks.values { task.cancel() }
@@ -172,6 +178,7 @@ final class AppBarController: NSObject {
     private func switchApplication(direction: Int) {
         guard swipeTask == nil, activationTasks.isEmpty else { return }
         let items = visibleItems
+        guard items.count > 1 else { return }
         let revision = store.revision
         let activeID = NSWorkspace.shared.frontmostApplication?.bundleIdentifier ?? ""
         swipeTask = Task { [weak self] in
@@ -190,7 +197,7 @@ final class AppBarController: NSObject {
                       (NSWorkspace.shared.frontmostApplication?.bundleIdentifier ?? "") == activeID,
                       let target, items.contains(target) else { return }
                 try await workspace.activateApplication(bundleIdentifier: target.bundleId)
-                presentation.refreshApplications(store.items)
+                if !Task.isCancelled { presentation.refreshVisibility(of: store.items) }
             } catch {
                 if !Task.isCancelled { showError("切换失败：\(error.localizedDescription)") }
             }
@@ -232,7 +239,7 @@ final class AppBarController: NSObject {
         menu.popUp(positioning: nil, at: NSPoint(x: max(0, view.bounds.width - 34), y: view.bounds.maxY), in: view)
     }
     @objc private func openFromMenu(_ sender: NSMenuItem) {
-        guard let id = sender.representedObject as? String, let item = store.items.first(where: { $0.id == id }) else { return }
+        guard let id = sender.representedObject as? String, let item = displayedItems.first(where: { $0.id == id }) else { return }
         open(item)
     }
     @objc private func manageFromMenu() { showManager() }

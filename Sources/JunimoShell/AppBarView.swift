@@ -1,55 +1,120 @@
 import AppKit
+import ApplicationServices
 import Combine
 import JunimoCore
 import SwiftUI
+
+struct AppBarRunningApplication {
+    let bundleID: String
+    let processID: pid_t
+    let isHidden: Bool
+}
 
 @MainActor
 final class AppBarPresentation: ObservableObject {
     @Published var enabled: Bool
     @Published var availableWidth: CGFloat = AppBarLayout.maximumWidth
     @Published var activeBundleID: String?
-    @Published var runningBundleIDs: Set<String> = []
+    @Published private(set) var visibleBundleIDs: Set<String> = []
     @Published var icons: [String: NSImage] = [:]
     @Published var error: String?
     private let defaults: UserDefaults
-    private let runningBundleIDsProvider: @MainActor () -> Set<String>
+    private let runningApplicationsProvider: @MainActor () -> [AppBarRunningApplication]
+    private let processesWithoutUsableWindowsProvider: @MainActor (Set<pid_t>) async -> Set<pid_t>
+    private var runningFavorites: [AppBarRunningApplication] = []
+    private var processesWithoutUsableWindows: Set<pid_t> = []
+    private var windowProbe: Task<Void, Never>?
 
     init(
         defaults: UserDefaults = .standard,
-        runningBundleIDsProvider: @escaping @MainActor () -> Set<String> = AppBarPresentation.systemRunningBundleIDs
+        runningApplicationsProvider: @escaping @MainActor () -> [AppBarRunningApplication] = AppBarPresentation.systemRunningApplications,
+        processesWithoutUsableWindowsProvider: @escaping @MainActor (Set<pid_t>) async -> Set<pid_t> = AppBarPresentation.systemProcessesWithoutUsableWindows
     ) {
         self.defaults = defaults
-        self.runningBundleIDsProvider = runningBundleIDsProvider
+        self.runningApplicationsProvider = runningApplicationsProvider
+        self.processesWithoutUsableWindowsProvider = processesWithoutUsableWindowsProvider
         defaults.removeObject(forKey: "appBar.placement")
         enabled = defaults.object(forKey: "appBar.enabled") as? Bool ?? true
-        runningBundleIDs = runningBundleIDsProvider()
     }
 
-    static func systemRunningBundleIDs() -> Set<String> {
-        Set(NSWorkspace.shared.runningApplications.compactMap { app in
-            app.isTerminated ? nil : app.bundleIdentifier
-        })
+    static func systemRunningApplications() -> [AppBarRunningApplication] {
+        NSWorkspace.shared.runningApplications.compactMap { app in
+            guard !app.isTerminated, let bundleID = app.bundleIdentifier else { return nil }
+            return AppBarRunningApplication(bundleID: bundleID, processID: app.processIdentifier, isHidden: app.isHidden)
+        }
+    }
+
+    static func systemProcessesWithoutUsableWindows(_ candidates: Set<pid_t>) async -> Set<pid_t> {
+        await Task.detached(priority: .utility) {
+            guard AXIsProcessTrusted() else { return Set<pid_t>() }
+            return Set(candidates.filter { processID in
+                let application = AXUIElementCreateApplication(processID)
+                AXUIElementSetMessagingTimeout(application, 0.15)
+                var value: CFTypeRef?
+                let status = AXUIElementCopyAttributeValue(application, kAXWindowsAttribute as CFString, &value)
+                return hasNoUsableWindows(status: status, windows: value as? [AXUIElement]) { window in
+                    AXUIElementSetMessagingTimeout(window, 0.15)
+                    var minimized: CFTypeRef?
+                    return AXUIElementCopyAttributeValue(window, kAXMinimizedAttribute as CFString, &minimized) == .success
+                        && (minimized as? Bool) == true
+                }
+            })
+        }.value
+    }
+
+    nonisolated static func hasNoUsableWindows<Window>(status: AXError, windows: [Window]?,
+                                                       isMinimized: (Window) -> Bool) -> Bool {
+        if status == .noValue { return true }
+        guard status == .success, let windows else { return false }
+        // 关闭最后一个窗口后进程可能继续运行，此时 AXWindows 返回空列表。
+        return windows.allSatisfy(isMinimized)
     }
 
     func toggle() { enabled.toggle(); defaults.set(enabled, forKey: "appBar.enabled") }
 
     func displayedItems(from items: [AppShortcut]) -> [AppShortcut] {
-        items.filter { runningBundleIDs.contains($0.bundleId) }
+        items.filter { visibleBundleIDs.contains($0.bundleId) }
     }
 
-    func refreshActiveApplication() {
+    func refreshVisibility(of items: [AppShortcut]) {
         let current = NSWorkspace.shared.frontmostApplication?.bundleIdentifier
         if activeBundleID != current {
             activeBundleID = current
         }
+        let favoriteIDs = Set(items.map(\.bundleId))
+        runningFavorites = runningApplicationsProvider().filter { favoriteIDs.contains($0.bundleID) }
+        processesWithoutUsableWindows.formIntersection(runningFavorites.map(\.processID))
+        publishVisibleApplications()
+
+        // 隐藏状态立即更新，跨进程读取窗口状态放到后台，避免卡住面板和手势。
+        let candidates = Set(runningFavorites.lazy.filter { !$0.isHidden }.map(\.processID))
+        guard windowProbe == nil, enabled, !candidates.isEmpty else { return }
+        windowProbe = Task { [weak self, processesWithoutUsableWindowsProvider] in
+            let unavailable = await processesWithoutUsableWindowsProvider(candidates)
+            guard let self, !Task.isCancelled else { return }
+            windowProbe = nil
+            processesWithoutUsableWindows.subtract(candidates)
+            processesWithoutUsableWindows.formUnion(unavailable)
+            publishVisibleApplications()
+        }
+    }
+
+    private func publishVisibleApplications() {
+        let visible = Set(runningFavorites.compactMap { app in
+            app.isHidden || processesWithoutUsableWindows.contains(app.processID) ? nil : app.bundleID
+        })
+        if visibleBundleIDs != visible {
+            visibleBundleIDs = visible
+        }
+    }
+
+    func stopWindowProbe() {
+        windowProbe?.cancel()
+        windowProbe = nil
     }
 
     func refreshApplications(_ items: [AppShortcut]) {
-        refreshActiveApplication()
-        let running = runningBundleIDsProvider()
-        if runningBundleIDs != running {
-            runningBundleIDs = running
-        }
+        refreshVisibility(of: items)
         let workspace = NSWorkspace.shared
         var images: [String: NSImage] = [:]
 
