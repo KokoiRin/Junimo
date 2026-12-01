@@ -1,0 +1,117 @@
+package codexactivity
+
+import (
+	"regexp"
+	"time"
+)
+
+// Hook 只携带路由及轮次身份。命令入口丢弃提示词、回复和 transcript_path。
+type Hook struct {
+	Event  string `json:"hook_event_name"`
+	Thread string `json:"session_id"`
+	Turn   string `json:"turn_id"`
+}
+
+var hookID = regexp.MustCompile(`^[a-zA-Z0-9_-]{1,128}$`)
+
+func (h Hook) Valid() bool {
+	return (h.Event == "UserPromptSubmit" || h.Event == "Stop" || h.Event == "Interrupt") &&
+		hookID.MatchString(h.Thread) && hookID.MatchString(h.Turn)
+}
+
+type hookTurn struct {
+	thread string
+	until  time.Time
+}
+
+// 开始信号填补本地状态尚未落盘的空档；结束信号只要求核实，不能直接发成功通知。
+func (m *Monitor) ObserveHook(h Hook) {
+	if !h.Valid() {
+		return
+	}
+	m.mu.Lock()
+	now := m.now()
+	m.hooksSeen = true
+	m.pruneHooks(now)
+	previous := m.snapshot.IsWorking
+	switch h.Event {
+	case "UserPromptSubmit":
+		_, finished := m.seen[h.Turn]
+		_, stopping := m.stops[h.Turn]
+		if !finished && !stopping {
+			for id, turn := range m.starts {
+				if turn.thread == h.Thread {
+					delete(m.starts, id)
+				}
+			}
+			m.starts[h.Turn] = hookTurn{h.Thread, now.Add(reconcileInterval)}
+			m.snapshot.IsWorking = true
+		}
+	case "Stop":
+		delete(m.starts, h.Turn)
+		if _, done := m.seen[h.Turn]; !done {
+			m.stops[h.Turn] = hookTurn{h.Thread, now.Add(4 * time.Second)}
+		}
+	case "Interrupt":
+		delete(m.starts, h.Turn)
+		delete(m.stops, h.Turn)
+		m.recheckWorkingUntil = now.Add(time.Second)
+		m.seen[h.Turn] = now.Unix()
+		for i, event := range m.pending {
+			if event.ID == h.Turn {
+				m.pending = append(m.pending[:i], m.pending[i+1:]...)
+				break
+			}
+		}
+	}
+	changed := previous != m.snapshot.IsWorking
+	notify := m.onChange
+	m.mu.Unlock()
+	if changed && notify != nil {
+		notify()
+	}
+	if h.Event != "UserPromptSubmit" {
+		select {
+		case m.wake <- struct{}{}:
+		default:
+		}
+	}
+}
+
+const reconcileInterval = 8 * time.Second // 在 15 秒通知有效期内仍能找回漏掉的完成信号。
+
+func (m *Monitor) pruneHooks(now time.Time) {
+	for id, turn := range m.starts {
+		if !now.Before(turn.until) {
+			delete(m.starts, id)
+		}
+	}
+	for id, turn := range m.stops {
+		if !now.Before(turn.until) {
+			delete(m.stops, id)
+		}
+	}
+}
+
+func (m *Monitor) nextScan(fallback time.Duration) time.Duration {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.pruneHooks(m.now())
+	switch {
+	case len(m.stops) != 0 || len(m.pending) != 0 || m.now().Before(m.recheckWorkingUntil):
+		return 350 * time.Millisecond
+	case m.hooksSeen && m.snapshot.Status == StatusAvailable:
+		return reconcileInterval
+	default:
+		return fallback
+	}
+}
+
+func (m *Monitor) superseded(event CompletionEvent) bool {
+	for id, turn := range m.starts {
+		if turn.thread == event.ThreadID && id != event.ID {
+			return true
+		}
+	}
+	return false
+}

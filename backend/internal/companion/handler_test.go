@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"junimo/backend/internal/antigravity"
 	"junimo/backend/internal/codexactivity"
 	"junimo/backend/internal/quota"
 )
@@ -182,4 +183,16 @@ func TestLongPollingForStateAndShortcuts(t *testing.T) {
 	case <-time.After(time.Second):
 		t.Fatal("app-shortcuts long poll did not wake on PUT")
 	}
+}
+
+func newHandler(
+	usageProvider func() quota.Snapshot,
+	activityProvider func() codexactivity.Snapshot,
+	stores ...*shortcutStore,
+) http.Handler {
+	return newSurfaceHandler(usageProvider, activityProvider, nil, nil, stores...)
+}
+
+func newSurfaceHandler(usageProvider func() quota.Snapshot, activityProvider func() codexactivity.Snapshot, grokProvider func() quota.Snapshot, gravityProvider func() antigravity.Snapshot, stores ...*shortcutStore) http.Handler {
+	return newSurfaceHandlerWithLifecycle(usageProvider, activityProvider, grokProvider, gravityProvider, newChangeNotifier(), nil, stores...)
 }

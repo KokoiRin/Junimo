@@ -235,3 +235,30 @@ func TestRepeatedStopDoesNotExtendNotificationDeadline(t *testing.T) {
 		t.Fatalf("同一会话的新轮次应创建新的提醒：%+v", events)
 	}
 }
+
+// 未安装 Antigravity 时两秒后的刷新沿用进程探测冷却期，首次出现摘要文件时则立刻重新确认应用是否已启动。
+func TestMissingDatabaseRespectsProcessProbeCooldown(t *testing.T) {
+	source := DesktopSource(t.TempDir())
+	m := NewMonitor(source)
+	probes := 0
+	m.watcher = processwatch.NewFunc("test", func(context.Context, string) (int, *bool) {
+		probes++
+		return 0, new(false)
+	})
+	start := time.Now()
+	m.refresh(t.Context(), start)
+	m.refresh(t.Context(), start.Add(2*time.Second))
+	if probes != 1 || m.Snapshot().IsWorking != nil {
+		t.Fatal("缺少数据库时应保留未知工作态并跳过重复探测")
+	}
+	if err := os.MkdirAll(filepath.Dir(source.db), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(source.db, nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	m.refresh(t.Context(), start.Add(3*time.Second))
+	if probes != 2 {
+		t.Fatal("新摘要出现时应重新检查应用")
+	}
+}

@@ -16,7 +16,6 @@ final class AppBarController: NSObject {
     let store: AppShortcutsStore
     let presentation: AppBarPresentation
     var isVisible: Bool { panel.isVisible }
-    var windowNumber: Int { panel.windowNumber }
     private let state: ShellState
     private let panel: AppBarPanel
     private let workspace = MacQuickLaunchWorkspace()
@@ -115,6 +114,7 @@ final class AppBarController: NSObject {
         geometryTimer = Timer.scheduledTimer(withTimeInterval: 2, repeats: true) { [weak self] _ in
             MainActor.assumeIsolated { self?.updateLayout() }
         }
+        geometryTimer?.tolerance = 0.2
         store.start()
     }
 

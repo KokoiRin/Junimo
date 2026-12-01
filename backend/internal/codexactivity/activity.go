@@ -66,29 +66,36 @@ type Snapshot struct {
 }
 
 type scanner interface {
-	Scan(context.Context) ([]Thread, error)
+	Scan(context.Context, map[string]bool) ([]Thread, error)
 	IsWorking(context.Context) bool
 }
 
 // Monitor 负责启动基线、完成去重与适配器错误隔离。
 type Monitor struct {
-	mu                 sync.RWMutex
-	scanner            scanner
-	now                func() time.Time
-	initialized        bool
-	completionBaseline int64
-	seen               map[string]struct{}
-	pending            []CompletionEvent
-	snapshot           Snapshot
-	onChange           func()
+	mu                  sync.RWMutex
+	scanner             scanner
+	now                 func() time.Time
+	initialized         bool
+	completionBaseline  int64
+	seen                map[string]int64
+	pending             []CompletionEvent
+	snapshot            Snapshot
+	onChange            func()
+	starts, stops       map[string]hookTurn
+	hooksSeen           bool
+	recheckWorkingUntil time.Time
+	wake                chan struct{}
 }
 
 // NewMonitor 创建尚未完成首次基线扫描的活动监控器。
 func NewMonitor(source scanner) *Monitor {
 	return &Monitor{
 		scanner:  source,
+		starts:   make(map[string]hookTurn),
+		stops:    make(map[string]hookTurn),
+		wake:     make(chan struct{}, 1),
 		now:      time.Now,
-		seen:     make(map[string]struct{}),
+		seen:     make(map[string]int64),
 		snapshot: Snapshot{Status: StatusLoading},
 	}
 }
@@ -102,11 +109,22 @@ func (monitor *Monitor) SetOnChange(fn func()) {
 
 // SetIdle 在目标应用退出并暂停轮询时清除残留的运行态标记。
 func (monitor *Monitor) SetIdle() {
+	monitor.mu.Lock()
+	clear(monitor.starts)
+	clear(monitor.stops)
+	monitor.hooksSeen = false
+	monitor.recheckWorkingUntil = time.Time{}
+	monitor.mu.Unlock()
 	monitor.setWorking(false)
 }
 
 func (monitor *Monitor) setWorking(working bool) {
 	monitor.mu.Lock()
+	monitor.pruneHooks(monitor.now())
+	if !working {
+		monitor.recheckWorkingUntil = time.Time{}
+	}
+	working = working || len(monitor.starts) > 0
 	changed := monitor.snapshot.IsWorking != working
 	monitor.snapshot.IsWorking = working
 	onChange := monitor.onChange
@@ -137,17 +155,19 @@ func (monitor *Monitor) Refresh(ctx context.Context) {
 	}
 	monitor.setWorking(working)
 	scanStartedAt := monitor.now().Unix()
-	threads, err := monitor.scanner.Scan(ctx)
+	monitor.mu.RLock()
+	fresh := make(map[string]bool, len(monitor.stops))
+	for _, turn := range monitor.stops {
+		fresh[turn.thread] = true
+	}
+	monitor.mu.RUnlock()
+	threads, err := monitor.scanner.Scan(ctx, fresh)
 	if errors.Is(ctx.Err(), context.Canceled) {
 		return
 	}
 	now := monitor.now().Unix()
 	monitor.mu.Lock()
 	previous := monitor.snapshot
-	if previous.CompletionEvent != nil {
-		ev := *previous.CompletionEvent
-		previous.CompletionEvent = &ev
-	}
 	onChange := monitor.onChange
 
 	if err != nil {
@@ -161,21 +181,15 @@ func (monitor *Monitor) Refresh(ctx context.Context) {
 		return
 	}
 
-	completed := completedEvents(threads)
+	minCompletedAt := now - int64(completionFreshnessWindow/time.Second)
 	if !monitor.initialized {
-		for _, event := range completed {
-			monitor.seen[event.ID] = struct{}{}
-		}
+		monitor.rememberCompletions(threads, minCompletedAt)
 		monitor.initialized = true
 		monitor.completionBaseline = scanStartedAt
-		monitor.snapshot.Status = StatusAvailable
-		monitor.snapshot.Message = ""
-		changed := !activitySnapshotsEqual(previous, monitor.snapshot)
-		monitor.mu.Unlock()
-		if changed && onChange != nil {
-			onChange()
+		// 启动基线保持静默，但本进程已经收过 Stop 的轮次仍须交付。
+		for id := range monitor.stops {
+			delete(monitor.seen, id)
 		}
-		return
 	}
 
 	candidates := latestIdleCompletionEvents(threads)
@@ -184,14 +198,18 @@ func (monitor *Monitor) Refresh(ctx context.Context) {
 		if _, exists := monitor.seen[event.ID]; exists {
 			continue
 		}
-		if !isFreshCompletion(event, now) || event.CompletedAt < monitor.completionBaseline {
+		stop, observedStop := monitor.stops[event.ID]
+		observedStop = observedStop && stop.thread == event.ThreadID
+		if monitor.superseded(event) {
+			continue
+		}
+		if !isFreshCompletion(event, now) || (!observedStop && event.CompletedAt < monitor.completionBaseline) {
 			continue
 		}
 		monitor.pending = append(monitor.pending, event)
+		delete(monitor.stops, event.ID)
 	}
-	for _, event := range completed {
-		monitor.seen[event.ID] = struct{}{}
-	}
+	monitor.rememberCompletions(threads, minCompletedAt)
 	monitor.pending = publishablePendingEvents(monitor.pending, candidates, now)
 	monitor.snapshot.Status = StatusAvailable
 	monitor.snapshot.Message = ""
@@ -220,6 +238,9 @@ func activitySnapshotsEqual(a, b Snapshot) bool {
 
 // publishablePendingEvents 在真正发布前再次检查队列，防止等待期间已继续运行的会话收到迟到提醒。
 func publishablePendingEvents(events, candidates []CompletionEvent, now int64) []CompletionEvent {
+	if len(events) == 0 {
+		return events
+	}
 	latest := make(map[string]string, len(candidates))
 	for _, candidate := range candidates {
 		latest[candidate.ThreadID] = candidate.ID
@@ -263,19 +284,14 @@ func isFreshCompletion(event CompletionEvent, now int64) bool {
 	return time.Duration(now-event.CompletedAt)*time.Second <= completionFreshnessWindow
 }
 
-// Run 同步执行活动监控并在 ctx 取消时关闭底层扫描器。
+// Run 持续刷新活动状态，直到本轮采集被取消。
 func (monitor *Monitor) Run(ctx context.Context, refreshInterval time.Duration, queryTimeout time.Duration) {
-	defer func() {
-		if closer, ok := monitor.scanner.(interface{ Close() }); ok {
-			closer.Close()
-		}
-	}()
 	for {
 		queryContext, cancel := context.WithTimeout(ctx, queryTimeout)
 		monitor.Refresh(queryContext)
 		cancel()
 
-		timer := time.NewTimer(refreshInterval)
+		timer := time.NewTimer(monitor.nextScan(refreshInterval))
 		select {
 		case <-ctx.Done():
 			if !timer.Stop() {
@@ -285,34 +301,27 @@ func (monitor *Monitor) Run(ctx context.Context, refreshInterval time.Duration, 
 				}
 			}
 			return
+		case <-monitor.wake:
+			timer.Stop()
 		case <-timer.C:
 		}
 	}
 }
 
-// Start 立即刷新并按固定间隔重试；超时只结束当次扫描，不终止后续恢复机会。
-func (monitor *Monitor) Start(ctx context.Context, refreshInterval time.Duration, queryTimeout time.Duration) {
-	go monitor.Run(ctx, refreshInterval, queryTimeout)
-}
-
-// completedEvents 按完成时间排序，使同一扫描内最新事件成为当前公开事实。
-func completedEvents(threads []Thread) []CompletionEvent {
-	var events []CompletionEvent
-	for _, thread := range threads {
-		for _, turn := range thread.Turns {
-			if turn.Status != TurnStatusCompleted || turn.ID == "" {
-				continue
-			}
-			events = append(events, CompletionEvent{
-				ID:          turn.ID,
-				ThreadID:    thread.ID,
-				Title:       threadTitle(thread),
-				CompletedAt: turn.CompletedAt,
-			})
+// 保留仍可能进入提醒窗口的轮次，包括曾被新一轮遮住的旧轮次。
+func (monitor *Monitor) rememberCompletions(threads []Thread, minCompletedAt int64) {
+	for id, completedAt := range monitor.seen {
+		if completedAt < minCompletedAt {
+			delete(monitor.seen, id)
 		}
 	}
-	sortCompletionEvents(events)
-	return events
+	for _, thread := range threads {
+		for _, turn := range thread.Turns {
+			if turn.Status == TurnStatusCompleted && turn.ID != "" && turn.CompletedAt >= minCompletedAt {
+				monitor.seen[turn.ID] = turn.CompletedAt
+			}
+		}
+	}
 }
 
 func sortCompletionEvents(events []CompletionEvent) {

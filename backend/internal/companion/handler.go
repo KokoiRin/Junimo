@@ -59,19 +59,6 @@ func (state *state) snapshot() stateResponse {
 	}
 }
 
-// newHandler 提供协议 v7 的状态快照、收藏管理和应用切换目标接口。
-func newHandler(
-	usageProvider func() quota.Snapshot,
-	activityProvider func() codexactivity.Snapshot,
-	stores ...*shortcutStore,
-) http.Handler {
-	return newSurfaceHandler(usageProvider, activityProvider, nil, nil, stores...)
-}
-
-func newSurfaceHandler(usageProvider func() quota.Snapshot, activityProvider func() codexactivity.Snapshot, grokProvider func() quota.Snapshot, gravityProvider func() antigravity.Snapshot, stores ...*shortcutStore) http.Handler {
-	return newSurfaceHandlerWithLifecycle(usageProvider, activityProvider, grokProvider, gravityProvider, newChangeNotifier(), nil, stores...)
-}
-
 func newSurfaceHandlerWithLifecycle(
 	usageProvider func() quota.Snapshot,
 	activityProvider func() codexactivity.Snapshot,

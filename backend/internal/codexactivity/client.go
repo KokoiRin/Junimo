@@ -21,17 +21,17 @@ type Client struct {
 }
 
 // NewClient 创建延迟启动的活动读取客户端。
-func NewClient(executable string) *Client {
+func NewClient(session *codexappserver.Session) *Client {
 	home, _ := os.UserHomeDir()
 	return &Client{
 		desktopWork: &workRoutes{home: home},
-		session:     codexappserver.NewSession(executable),
+		session:     session,
 		cache:       make(map[string]Thread),
 	}
 }
 
 // Scan 返回最近线程及其在本次更新时间对应的 turn 投影。
-func (client *Client) Scan(ctx context.Context) ([]Thread, error) {
+func (client *Client) Scan(ctx context.Context, fresh map[string]bool) ([]Thread, error) {
 	client.mu.Lock()
 	defer client.mu.Unlock()
 	var listed struct {
@@ -45,29 +45,48 @@ func (client *Client) Scan(ctx context.Context) ([]Thread, error) {
 		return nil, err
 	}
 
+	client.workingMu.Lock()
+	localTurns := client.workingCache.turns // 每次采样替换整张只读表。
+	client.workingMu.Unlock()
 	threads := make([]Thread, 0, len(listed.Data))
 	current := make(map[string]struct{}, len(listed.Data))
 	for _, summary := range listed.Data {
 		current[summary.ID] = struct{}{}
-		if cached, exists := client.cache[summary.ID]; exists && cached.UpdatedAt == summary.UpdatedAt {
+		if turns := localTurns[summary.ID]; len(turns) > 0 {
+			thread := summary.project()
+			thread.Turns = turns
+			threads = append(threads, thread)
+			delete(client.cache, summary.ID)
+			continue
+		}
+		if cached, exists := client.cache[summary.ID]; exists && !fresh[summary.ID] && cached.UpdatedAt == summary.UpdatedAt {
 			threads = append(threads, cached)
 			continue
 		}
-		var turns struct {
-			Data []turnPayload `json:"data"`
-		}
-		if err := client.session.Call(ctx, "thread/turns/list", map[string]any{
-			"threadId":      summary.ID,
-			"limit":         20,
-			"itemsView":     "notLoaded",
-			"sortDirection": "desc",
-		}, &turns); err != nil {
+		thread, err := client.readTurns(ctx, summary)
+		if err != nil {
 			return nil, err
 		}
-		summary.Turns = turns.Data
-		thread := summary.project()
-		client.cache[thread.ID] = thread
+		if fresh[thread.ID] {
+			// Stop 可能先于提交。下一次保底扫描也要看到同一秒内迟到的终态。
+			delete(client.cache, thread.ID)
+		} else {
+			client.cache[thread.ID] = thread
+		}
 		threads = append(threads, thread)
+	}
+	// 最近列表只含十二项；有明确 Stop 的较旧会话同样需要核实。
+	for id := range fresh {
+		if _, listed := current[id]; listed {
+			continue
+		}
+		if turns := localTurns[id]; len(turns) > 0 {
+			threads = append(threads, Thread{ID: id, Turns: turns})
+			continue
+		}
+		if thread, err := client.readTurns(ctx, threadPayload{ID: id}); err == nil {
+			threads = append(threads, thread)
+		}
 	}
 	for id := range client.cache {
 		if _, exists := current[id]; !exists {
@@ -77,9 +96,20 @@ func (client *Client) Scan(ctx context.Context) ([]Thread, error) {
 	return threads, nil
 }
 
-// Close 停止客户端拥有的 app-server 子进程。
-func (client *Client) Close() {
-	client.session.Close()
+func (client *Client) readTurns(ctx context.Context, summary threadPayload) (Thread, error) {
+	var turns struct {
+		Data []turnPayload `json:"data"`
+	}
+	if err := client.session.Call(ctx, "thread/turns/list", map[string]any{
+		"threadId":      summary.ID,
+		"limit":         20,
+		"itemsView":     "notLoaded",
+		"sortDirection": "desc",
+	}, &turns); err != nil {
+		return Thread{}, err
+	}
+	summary.Turns = turns.Data
+	return summary.project(), nil
 }
 
 type threadPayload struct {

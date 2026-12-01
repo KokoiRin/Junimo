@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/binary"
+	"encoding/json"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -33,15 +34,18 @@ type workingCache struct {
 	stamp    workingDBStamp
 	locksKey string
 	result   bool
+	turns    map[string][]Turn
 	valid    bool
 }
 
 // 独立 app-server 会把其他进程正在执行的 turn 投影为 interrupted。
 // 只对有活跃写入者的会话查询最新一轮，避免崩溃遗留的 inProgress 记录点亮圆环。
 func (client *Client) IsWorking(ctx context.Context) bool {
-	if client.desktopWork != nil && client.desktopWork.home != "" && client.desktopWork.working(time.Now()) {
-		return true
-	}
+	desktopActive := client.desktopWork != nil && client.desktopWork.home != "" && client.desktopWork.working(time.Now())
+	return client.readWriterActivity(ctx) || desktopActive
+}
+
+func (client *Client) readWriterActivity(ctx context.Context) bool {
 	home := os.Getenv("CODEX_HOME")
 	if home == "" {
 		userHome, err := os.UserHomeDir()
@@ -87,23 +91,45 @@ func (client *Client) IsWorking(ctx context.Context) bool {
 	}
 	client.workingMu.Unlock()
 
-	query := "WITH live(id) AS (VALUES " + locksKey + `) SELECT EXISTS (
-		SELECT 1 FROM live WHERE (
-			SELECT status FROM thread_turns WHERE thread_id = live.id
-			ORDER BY rollout_ordinal DESC LIMIT 1
-		) = 'inProgress')`
-	result, err := exec.CommandContext(ctx, "/usr/bin/sqlite3", "-init", "/dev/null", "-batch", "-readonly", "-cmd", ".timeout 250", db, query).Output()
+	// 同一次只读快照同时驱动圆环和完成事件。按会话索引只取最新 20 轮，与 RPC 的窗口一致。
+	query := "WITH live(id) AS (VALUES " + locksKey + `) SELECT live.id AS threadId,
+		t.turn_id AS id, t.status, t.completed_at AS completedAt
+		FROM live CROSS JOIN thread_turns t WHERE t.rowid IN (
+			SELECT rowid FROM thread_turns WHERE thread_id=live.id ORDER BY rollout_ordinal DESC LIMIT 20
+		) ORDER BY live.id, t.rollout_ordinal DESC`
+	result, err := exec.CommandContext(ctx, "/usr/bin/sqlite3", "-init", "/dev/null", "-batch", "-readonly", "-json", "-cmd", ".timeout 250", db, query).Output()
+	var rows []struct {
+		ThreadID string `json:"threadId"`
+		Turn
+	}
 	if err != nil {
+		// 旧版数据库可能只有用于绿环的状态字段，完成信息仍由 RPC 提供。
+		legacy := "WITH live(id) AS (VALUES " + locksKey + `) SELECT EXISTS (
+			SELECT 1 FROM live WHERE (SELECT status FROM thread_turns WHERE thread_id=live.id
+			ORDER BY rollout_ordinal DESC LIMIT 1)='inProgress')`
+		result, err = exec.CommandContext(ctx, "/usr/bin/sqlite3", "-init", "/dev/null", "-batch", "-readonly", "-cmd", ".timeout 250", db, legacy).Output()
+		client.invalidateWorkingCache()
+		return err == nil && bytes.Equal(bytes.TrimSpace(result), []byte("1"))
+	}
+	if len(bytes.TrimSpace(result)) > 0 && json.Unmarshal(result, &rows) != nil {
 		client.invalidateWorkingCache()
 		return false
 	}
-	working := bytes.Equal(bytes.TrimSpace(result), []byte("1"))
+	turns := make(map[string][]Turn)
+	working := false
+	for _, row := range rows {
+		if len(turns[row.ThreadID]) == 0 && row.Status == TurnStatusInProgress {
+			working = true
+		}
+		turns[row.ThreadID] = append(turns[row.ThreadID], row.Turn)
+	}
 	client.workingMu.Lock()
 	client.workingCache = workingCache{
 		dbPath:   db,
 		stamp:    stamp,
 		locksKey: locksKey,
 		result:   working,
+		turns:    turns,
 		valid:    true,
 	}
 	client.workingMu.Unlock()

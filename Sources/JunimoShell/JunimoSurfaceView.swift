@@ -372,29 +372,30 @@ private struct WorkingQuotaArc: View {
     let palette: UsageRingPalette
     var onAppearance: ((Bool) -> Void)?
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @State private var spinning = false
+    @State private var start = Date()
 
     var body: some View {
-        RotatingQuotaStroke(fraction: fraction, palette: palette, degrees: spinning && !reduceMotion ? 270 : -90)
-            .animation(reduceMotion ? nil : .linear(duration: 2.4).repeatForever(autoreverses: false),
-                       value: spinning && !reduceMotion)
-            .onAppear {
-                spinning = true
-                onAppearance?(reduceMotion)
+        Group {
+            if reduceMotion {
+                RotatingQuotaStroke(fraction: fraction, palette: palette, degrees: -90)
+            } else {
+                // 16 点圆环每 2.4 秒一圈，24 帧时弧头每帧移动不到一个逻辑点。
+                TimelineView(.periodic(from: start, by: 1.0 / 24)) { frame in
+                    let elapsed = frame.date.timeIntervalSince(start)
+                    let phase = elapsed.truncatingRemainder(dividingBy: 2.4) / 2.4
+                    RotatingQuotaStroke(fraction: fraction, palette: palette, degrees: -90 + 360 * phase)
+                }
             }
+        }
+        .onAppear { onAppearance?(reduceMotion) }
     }
 }
 
 // 在固定画布中沿圆周移动起点，避免旋转已栅格化的小圆环时反复采样边缘。
-struct RotatingQuotaStroke: View, Animatable {
+struct RotatingQuotaStroke: View {
     let fraction: CGFloat
     let palette: UsageRingPalette
-    var degrees: Double
-
-    var animatableData: Double {
-        get { degrees }
-        set { degrees = newValue }
-    }
+    let degrees: Double
 
     var body: some View {
         Canvas { context, size in
@@ -415,9 +416,18 @@ struct RotatingQuotaStroke: View, Animatable {
             let style = StrokeStyle(lineWidth: ringStroke, lineCap: .round)
             var arc = Path()
             arc.addArc(center: center, radius: radius, startAngle: start, endAngle: end, clockwise: false)
-            context.stroke(arc, with: .color(palette.idle), style: style)
+            // 渐变从尾端圆帽之前起步，整个圆帽同色；沿实有额度弧恢复到原色。
+            let capMargin = asin(min(1, ringStroke / (2 * radius))) / (2 * .pi)
+            let tail = palette.idle.opacity(0.52)
+            let bodyGradient = Gradient(stops: [
+                .init(color: tail, location: 0),
+                .init(color: tail, location: capMargin),
+                .init(color: palette.idle, location: capMargin + 0.65 * fraction)
+            ])
+            context.stroke(arc, with: .conicGradient(bodyGradient, center: center,
+                angle: .degrees(degrees - 360 * capMargin)), style: style)
 
-            // 只在前端短弧内沿弦渐变，尾部圆角始终取弧身色。
+            // 弧头独立叠在最上面，满额时两端重合也能看到运动方向。
             let headStart = Angle.degrees(end.degrees - min(54, 90 * fraction))
             var head = Path()
             head.addArc(center: center, radius: radius, startAngle: headStart, endAngle: end, clockwise: false)

@@ -13,8 +13,8 @@ type Client struct {
 	session *codexappserver.Session
 }
 
-func NewClient(executable string) *Client {
-	return &Client{session: codexappserver.NewSession(executable)}
+func NewClient(session *codexappserver.Session) *Client {
+	return &Client{session: session}
 }
 
 func (client *Client) Query(ctx context.Context) (quota.Snapshot, error) {
@@ -28,9 +28,4 @@ func (client *Client) Query(ctx context.Context) (quota.Snapshot, error) {
 	}
 	snapshot.RefreshedAt = time.Now().UTC().Format(time.RFC3339)
 	return snapshot, nil
-}
-
-// Close 停止客户端持有的 app-server 子进程。
-func (client *Client) Close() {
-	client.session.Close()
 }

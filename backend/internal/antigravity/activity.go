@@ -226,9 +226,9 @@ func (m *Monitor) Snapshot() Snapshot {
 
 func (m *Monitor) refresh(ctx context.Context, now time.Time) {
 	version := m.source.version()
-	dbChanged := !m.loaded || m.version != version
+	dbChanged := m.version != version
 	snapshot := Snapshot{IsAppRunning: m.watcher.IsRunning(ctx, now, dbChanged)}
-	if dbChanged {
+	if dbChanged || (!m.loaded && !version.DB.Modified.IsZero()) {
 		rows, err := m.source.tasks(ctx, version)
 		m.tasks, m.version, m.loaded = rows, version, err == nil
 		if err == nil {

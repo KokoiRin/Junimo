@@ -7,7 +7,7 @@ import (
 	"time"
 )
 
-// Querier 封装单个 Agent 额度来源的一次拉取动作；若实现 Close()，将在监控停止时自动释放资源。
+// Querier 封装单个 Agent 额度来源的一次拉取动作。
 type Querier interface {
 	Query(context.Context) (Snapshot, error)
 }
@@ -74,13 +74,8 @@ func (monitor *Monitor) Refresh(ctx context.Context) {
 	}
 }
 
-// Run 同步执行首次查询并按固定周期刷新，直到 ctx 取消且查询器 Close() 完成后返回。
+// Run 同步执行首次查询并按固定周期刷新，直到 ctx 取消。
 func (monitor *Monitor) Run(ctx context.Context, refreshInterval time.Duration, queryTimeout time.Duration) {
-	defer func() {
-		if closer, ok := monitor.querier.(interface{ Close() }); ok {
-			closer.Close()
-		}
-	}()
 	for {
 		queryContext, cancel := context.WithTimeout(ctx, queryTimeout)
 		monitor.Refresh(queryContext)
@@ -99,9 +94,4 @@ func (monitor *Monitor) Run(ctx context.Context, refreshInterval time.Duration, 
 		case <-timer.C:
 		}
 	}
-}
-
-// Start 在后台 goroutine 中运行额度监控器。
-func (monitor *Monitor) Start(ctx context.Context, refreshInterval time.Duration, queryTimeout time.Duration) {
-	go monitor.Run(ctx, refreshInterval, queryTimeout)
 }

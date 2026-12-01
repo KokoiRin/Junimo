@@ -2,6 +2,7 @@ package codexusage
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -9,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"junimo/backend/internal/codexappserver"
 	"junimo/backend/internal/quota"
 )
 
@@ -37,8 +39,9 @@ done
 		t.Fatal(err)
 	}
 
-	client := NewClient(executable)
-	defer client.Close()
+	session := codexappserver.NewSession(executable)
+	t.Cleanup(session.Close)
+	client := NewClient(session)
 
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
@@ -75,7 +78,7 @@ done
 func TestParseRateLimitsClampsUnexpectedPercentages(t *testing.T) {
 	for _, test := range []struct{ used, remaining int }{{105, 0}, {-5, 100}} {
 		response := []byte(fmt.Sprintf(`{"result":{"rateLimits":{"primary":{"usedPercent":%d,"windowDurationMins":10080}}}}`, test.used))
-		snapshot, err := ParseRateLimits(response)
+		snapshot, err := parseRateLimitsFixture(response)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -98,7 +101,7 @@ func TestParseRateLimitsRejectsMalformedOrIncompleteResponses(t *testing.T) {
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
-			if _, err := ParseRateLimits([]byte(test.response)); err == nil {
+			if _, err := parseRateLimitsFixture([]byte(test.response)); err == nil {
 				t.Fatal("ParseRateLimits should reject an unusable response")
 			}
 		})
@@ -112,7 +115,7 @@ func TestParseRateLimitsSelectsExhaustedWeeklyWindow(t *testing.T) {
 		"rateLimitsByLimitId":{"codex":{"primary":{"usedPercent":0,"windowDurationMins":300},
 			"secondary":{"usedPercent":100,"windowDurationMins":10080,"resetsAt":1784241823}}}
 	}}`)
-	snapshot, err := ParseRateLimits(response)
+	snapshot, err := parseRateLimitsFixture(response)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -126,7 +129,7 @@ func TestParseRateLimitsSelectsExhaustedWeeklyWindow(t *testing.T) {
 func TestParseRateLimitsSupportsSecondaryOnly(t *testing.T) {
 	response := []byte(`{"result":{"rateLimits":{"primary":{"usedPercent":null},
 		"secondary":{"usedPercent":20,"windowDurationMins":10080}}}}`)
-	snapshot, err := ParseRateLimits(response)
+	snapshot, err := parseRateLimitsFixture(response)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -143,7 +146,7 @@ func TestParseRateLimitsAllowsMissingSecondaryAndPreservesResetTime(t *testing.T
 		}}
 	}`)
 
-	snapshot, err := ParseRateLimits(response)
+	snapshot, err := parseRateLimitsFixture(response)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -160,7 +163,17 @@ func TestParseRateLimitsAllowsMissingSecondaryAndPreservesResetTime(t *testing.T
 
 // 客户端收到空可执行文件路径时，应在启动进程前立即返回错误，不能生成 loading 或 available 的伪快照。
 func TestClientRequiresAnExecutable(t *testing.T) {
-	if _, err := NewClient("").Query(context.Background()); err == nil {
+	if _, err := NewClient(codexappserver.NewSession("")).Query(context.Background()); err == nil {
 		t.Fatal("query should fail when no Codex executable is available")
 	}
+}
+
+func parseRateLimitsFixture(data []byte) (quota.Snapshot, error) {
+	var response struct {
+		Result rateLimitsResult `json:"result"`
+	}
+	if err := json.Unmarshal(data, &response); err != nil {
+		return quota.Snapshot{}, err
+	}
+	return snapshotFromRateLimits(response.Result)
 }

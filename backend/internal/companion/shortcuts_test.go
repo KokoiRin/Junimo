@@ -213,3 +213,9 @@ func TestShortcutMigratesUnversionedCollection(t *testing.T) {
 		t.Fatalf("%+v %v", restored, err)
 	}
 }
+
+func (s *shortcutStore) save(value appShortcuts) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.persist(value)
+}

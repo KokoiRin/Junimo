@@ -2,6 +2,8 @@ package codexappserver
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -159,5 +161,78 @@ done
 	}
 	if !result.OK {
 		t.Fatal("call should complete after the large notification")
+	}
+}
+
+// 同一进程挂起额度查询时，任务查询仍能先收到自己的结果；取消额度请求后，迟到响应也不能串到另一个任务请求。
+func TestSharedSessionRoutesOverlappingRequests(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "codex")
+	t.Setenv("JUNIMO_SESSION_DIR", dir)
+	script := `#!/bin/sh
+echo start >> "$JUNIMO_SESSION_DIR/starts"
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+  case "$line" in
+    *'"method":"initialize"'*) printf '{"id":%s,"result":{}}\n' "$id" ;;
+    *'"method":"quota"'*) slow=$id; touch "$JUNIMO_SESSION_DIR/quota" ;;
+    *'"method":"activity"'*) printf '{"id":%s,"result":"activity"}\n' "$id" ;;
+    *'"method":"hold"'*) hold=$id; touch "$JUNIMO_SESSION_DIR/hold" ;;
+    *'"method":"release"'*)
+      printf '{"id":%s,"result":"late"}\n' "$slow"
+      printf '{"id":%s,"result":"hold"}\n' "$hold"
+      printf '{"id":%s,"result":"release"}\n' "$id" ;;
+  esac
+done`
+	if err := os.WriteFile(path, []byte(script), 0755); err != nil {
+		t.Fatal(err)
+	}
+	s := NewSession(path)
+	t.Cleanup(s.Close)
+	ctx, stop := context.WithTimeout(t.Context(), 5*time.Second)
+	defer stop()
+	call := func(ctx context.Context, method string) error {
+		var got string
+		if err := s.Call(ctx, method, nil, &got); err != nil {
+			return err
+		}
+		if got != method {
+			return fmt.Errorf("%s 收到 %q", method, got)
+		}
+		return nil
+	}
+	waitFor := func(file string) {
+		t.Helper()
+		for ctx.Err() == nil {
+			if _, err := os.Stat(filepath.Join(dir, file)); err == nil {
+				return
+			}
+			time.Sleep(time.Millisecond)
+		}
+		t.Fatalf("未收到 %s 请求", file)
+	}
+	slowCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	slow := make(chan error, 1)
+	go func() { slow <- call(slowCtx, "quota") }()
+	waitFor("quota")
+	if err := call(ctx, "activity"); err != nil {
+		t.Fatal(err)
+	}
+	held := make(chan error, 1)
+	go func() { held <- call(ctx, "hold") }()
+	waitFor("hold")
+	cancel()
+	if err := <-slow; !errors.Is(err, context.Canceled) {
+		t.Fatalf("取消额度查询：%v", err)
+	}
+	if err := call(ctx, "release"); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-held; err != nil {
+		t.Fatal(err)
+	}
+	if starts, err := os.ReadFile(filepath.Join(dir, "starts")); err != nil || string(starts) != "start\n" {
+		t.Fatalf("同一批查询启动了多个进程：%q %v", starts, err)
 	}
 }

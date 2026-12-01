@@ -3,7 +3,6 @@ package quota
 import (
 	"context"
 	"errors"
-	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -17,7 +16,6 @@ func (failingQuerier) Query(context.Context) (Snapshot, error) {
 type fixedQuerier struct {
 	snapshot Snapshot
 	calls    chan struct{}
-	closed   *atomic.Bool
 }
 
 func (querier fixedQuerier) Query(context.Context) (Snapshot, error) {
@@ -28,12 +26,6 @@ func (querier fixedQuerier) Query(context.Context) (Snapshot, error) {
 		}
 	}
 	return querier.snapshot, nil
-}
-
-func (querier fixedQuerier) Close() {
-	if querier.closed != nil {
-		querier.closed.Store(true)
-	}
 }
 
 // 新监控器初始为 loading，外部查询返回错误后应切换为 unavailable，并保留非空失败原因供 UI 降级诊断。
@@ -74,17 +66,19 @@ func TestMonitorPublishesDefensiveCopyOnSuccessfulRefresh(t *testing.T) {
 	}
 }
 
-// 使用 1 小时刷新间隔启动监控器时，首次查询应在 1 秒内发生并发布 available；取消上下文后应自动关闭支持 Close 的查询器。
-func TestMonitorStartRefreshesImmediatelyAndClosesOnCancel(t *testing.T) {
+// 使用 1 小时刷新间隔启动监控器时，首次查询应在 1 秒内发生并发布 available；取消上下文后应立即停止等待下一次刷新。
+func TestMonitorRefreshesImmediatelyAndStopsOnCancel(t *testing.T) {
 	calls := make(chan struct{}, 1)
-	var closed atomic.Bool
+	done := make(chan struct{})
 	monitor := NewMonitor(fixedQuerier{
 		snapshot: Snapshot{Status: StatusAvailable},
 		calls:    calls,
-		closed:   &closed,
 	})
 	ctx, cancel := context.WithCancel(context.Background())
-	monitor.Start(ctx, time.Hour, time.Second)
+	go func() {
+		defer close(done)
+		monitor.Run(ctx, time.Hour, time.Second)
+	}()
 
 	select {
 	case <-calls:
@@ -101,11 +95,9 @@ func TestMonitorStartRefreshesImmediatelyAndClosesOnCancel(t *testing.T) {
 		t.Fatalf("status = %q, want available", status)
 	}
 	cancel()
-	deadline = time.Now().Add(time.Second)
-	for !closed.Load() && time.Now().Before(deadline) {
-		time.Sleep(time.Millisecond)
-	}
-	if !closed.Load() {
-		t.Fatal("monitor should close its querier when stopped")
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("取消后仍在等待下次采集")
 	}
 }

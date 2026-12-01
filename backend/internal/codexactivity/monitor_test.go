@@ -16,7 +16,7 @@ type fakeScanner struct {
 
 func (scanner *fakeScanner) IsWorking(context.Context) bool { return false }
 
-func (scanner *fakeScanner) Scan(context.Context) ([]Thread, error) {
+func (scanner *fakeScanner) Scan(context.Context, map[string]bool) ([]Thread, error) {
 	scanner.mu.Lock()
 	defer scanner.mu.Unlock()
 	return scanner.threads, scanner.err
@@ -378,7 +378,7 @@ func TestMonitorStartRefreshesImmediatelyAndRetries(t *testing.T) {
 	monitor := NewMonitor(scanner)
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	monitor.Start(ctx, 10*time.Millisecond, 100*time.Millisecond)
+	go monitor.Run(ctx, 10*time.Millisecond, 100*time.Millisecond)
 
 	waitForActivityStatus(t, monitor, StatusUnavailable)
 	scanner.set([]Thread{}, nil)
@@ -417,5 +417,33 @@ func TestNewerUnsuccessfulTurnSupersedesCompletion(t *testing.T) {
 		if len(pending) != 1 || len(candidates) != 0 || len(publishablePendingEvents(pending, candidates, 102)) != 0 {
 			t.Fatalf("新一轮为 %s 时，上一轮仍可投递", status)
 		}
+	}
+}
+
+// 同一轮完成后离开最近列表又在提醒期内返回时只投递一次，过期后即使仍在历史中也会从去重集合释放。
+func TestRememberOnlyNotifyableCompletions(t *testing.T) {
+	current := int64(100)
+	source := &fakeScanner{}
+	m := testMonitorAt(source, &current)
+	m.Refresh(t.Context())
+	current++
+	rows := []Thread{completedThread("chat", "turn", "任务", current)}
+	source.set(rows, nil)
+	m.Refresh(t.Context())
+	if event := m.Snapshot().CompletionEvent; event == nil || event.ID != "turn" {
+		t.Fatal("新任务没有投递")
+	}
+	source.set(nil, nil)
+	m.Refresh(t.Context())
+	current += 15
+	source.set(rows, nil)
+	m.Refresh(t.Context())
+	if _, ok := m.seen["turn"]; !ok {
+		t.Fatal("截止秒仍需去重")
+	}
+	current++
+	m.Refresh(t.Context())
+	if len(m.seen) != 0 {
+		t.Fatal("已过期的记录仍占用去重空间")
 	}
 }

@@ -1,0 +1,38 @@
+{
+  "description": "Junimo task activity",
+  "hooks": {
+    "UserPromptSubmit": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "/Applications/Junimo.app/Contents/MacOS/junimo-backend codex-hook",
+            "timeout": 1
+          }
+        ]
+      }
+    ],
+    "Stop": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "/Applications/Junimo.app/Contents/MacOS/junimo-backend codex-hook",
+            "timeout": 1
+          }
+        ]
+      }
+    ],
+    "Interrupt": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "/Applications/Junimo.app/Contents/MacOS/junimo-backend codex-hook",
+            "timeout": 1
+          }
+        ]
+      }
+    ]
+  }
+}

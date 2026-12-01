@@ -268,10 +268,10 @@ func testAppBarWindowVisibility() async {
     await waitFor(true)
     // 所有收藏应用退出后，右侧应用栏应自动隐藏，避免展示未启动应用。
     running = []
-    presentation.refreshActiveApplication()
+    presentation.refreshApplications(controller.store.items)
     await waitFor(false)
     running = ["com.apple.finder"]
-    presentation.refreshActiveApplication()
+    presentation.refreshApplications(controller.store.items)
     await waitFor(true)
     state.pointerEntered()
     await waitFor(false)
@@ -510,7 +510,7 @@ func testUsageRingsRender(codexOpen: Bool, grokOpen: Bool, appOpen: Bool, workin
     }
 }
 
-// 绿色和紫色工作弧转到相反方向时，浅绿及近白高光应各自随弧头换边，弧尾保留自己的弧身色。
+// 绿色和紫色半圈工作弧转到相反方向时，高光应随弧头换边，另一端的圆帽保持半透明。
 @MainActor
 func testOnlyLeadingCapIsHighlighted() {
     let size = CGSize(width: 16, height: 16)
@@ -524,20 +524,24 @@ func testOnlyLeadingCapIsHighlighted() {
             let bitmap = render(stroke.frame(width: size.width, height: size.height), size: size)
             var headPixels = 0
             var tailPixels = 0
+            var tailOpacity: CGFloat = 0
             for x in 0..<bitmap.pixelsWide {
                 let unitX = (CGFloat(x) + 0.5) / CGFloat(bitmap.pixelsWide)
                 guard unitX < 0.2 || unitX > 0.8 else { continue }
                 for y in 0..<bitmap.pixelsHigh {
                     let unitY = (CGFloat(y) + 0.5) / CGFloat(bitmap.pixelsHigh)
                     guard abs(unitY - 0.5) < 0.08,
-                          let color = bitmap.colorAt(x: x, y: y)?.usingColorSpace(.sRGB),
+                          let color = bitmap.colorAt(x: x, y: y)?.usingColorSpace(.sRGB) else { continue }
+                    let isHead = (unitX < 0.5) == (degrees == 0)
+                    if !isHead { tailOpacity = max(tailOpacity, color.alphaComponent) }
+                    guard
                           color.alphaComponent > 0.8, color.redComponent > red,
                           color.greenComponent > green else { continue }
-                    if (unitX < 0.5) == (degrees == 0) { headPixels += 1 } else { tailPixels += 1 }
+                    if isHead { headPixels += 1 } else { tailPixels += 1 }
                 }
             }
-            guard headPixels > 0 && tailPixels == 0 else {
-                fail("\(name) 工作弧转到 \(degrees)° 时，弧头有 \(headPixels) 个亮像素，弧尾有 \(tailPixels) 个")
+            guard headPixels > 0 && tailPixels == 0 && (0.45...0.68).contains(tailOpacity) else {
+                fail("\(name) 工作弧转到 \(degrees)° 时，弧头有 \(headPixels) 个亮像素，弧尾有 \(tailPixels) 个，尾端不透明度 \(tailOpacity)")
             }
         }
     }
@@ -554,6 +558,10 @@ func testAppBarCapsuleHitTesting() {
 }
 
 Task { @MainActor in
+    if CommandLine.arguments.dropFirst() == ["--perf-rings"] {
+        do { try await measureRingPerformance(); exit(0) }
+        catch { fail("圆环性能采样失败，\(error)") }
+    }
     testOnlyLeadingCapIsHighlighted()
     testAppBarCapsuleHitTesting()
     await testUsageRingsRender(codexOpen: false, grokOpen: false, appOpen: false, working: false)
@@ -587,4 +595,8 @@ Task { @MainActor in
     print("Junimo companion visual regression tests passed")
     exit(0)
 }
-RunLoop.main.run()
+if CommandLine.arguments.dropFirst() == ["--perf-rings"] {
+    NSApplication.shared.run()
+} else {
+    RunLoop.main.run()
+}

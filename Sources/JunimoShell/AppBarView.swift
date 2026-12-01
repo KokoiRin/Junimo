@@ -42,19 +42,19 @@ final class AppBarPresentation: ObservableObject {
         if activeBundleID != current {
             activeBundleID = current
         }
+    }
+
+    func refreshApplications(_ items: [AppShortcut]) {
+        refreshActiveApplication()
         let running = runningBundleIDsProvider()
         if runningBundleIDs != running {
             runningBundleIDs = running
         }
-    }
-
-    func refreshApplications(_ items: [AppShortcut], forceReloadIcons: Bool = false) {
-        refreshActiveApplication()
         let workspace = NSWorkspace.shared
         var images: [String: NSImage] = [:]
-        var changed = forceReloadIcons || icons.count != items.count
+
         for item in items {
-            if !forceReloadIcons, let cached = icons[item.bundleId] {
+            if let cached = icons[item.bundleId] {
                 images[item.bundleId] = cached
                 continue
             }
@@ -62,15 +62,9 @@ final class AppBarPresentation: ObservableObject {
                 let icon = workspace.icon(forFile: url.path)
                 icon.size = NSSize(width: 24, height: 24)
                 images[item.bundleId] = icon
-                changed = true
-            } else if icons[item.bundleId] != nil {
-                changed = true
             }
         }
-        if !changed && Set(images.keys) != Set(icons.keys) {
-            changed = true
-        }
-        if changed {
+        if images.keys != icons.keys {
             icons = images
         }
     }

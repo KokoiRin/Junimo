@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -35,33 +36,27 @@ func Run(ctx context.Context) error {
 	if os.Getenv("JUNIMO_INSTANCE_ID") != "" {
 		go cancelWhenParentExits(ctx, cancel, os.Getppid(), os.Getppid)
 	}
-	executable := codexappserver.ResolveExecutable()
-	usageMonitor := quota.NewMonitor(codexusage.NewClient(executable))
+	session := codexappserver.NewSession(codexappserver.ResolveExecutable())
+	usageMonitor := quota.NewMonitor(codexusage.NewClient(session))
 	grokMonitor := quota.NewMonitor(grokusage.NewClient())
-	activityMonitor := codexactivity.NewMonitor(codexactivity.NewClient(executable))
+	activityMonitor := codexactivity.NewMonitor(codexactivity.NewClient(session))
 	monitorContext, stopMonitors := context.WithCancel(ctx)
-	defer stopMonitors()
 
 	stateNotifier := newChangeNotifier()
 	usageMonitor.SetOnChange(stateNotifier.Notify)
 	grokMonitor.SetOnChange(stateNotifier.Notify)
 	activityMonitor.SetOnChange(stateNotifier.Notify)
 
-	codexUsageGate := newAgentGate(monitorContext, func(runCtx context.Context) {
-		usageMonitor.Run(runCtx, usageRefreshInterval, usageQueryTimeout)
-	}, nil)
-	codexActivityGate := newAgentGate(monitorContext, func(runCtx context.Context) {
+	codexGate := newAgentGate(monitorContext, func(runCtx context.Context) {
+		defer session.Close()
+		var monitors sync.WaitGroup
+		monitors.Go(func() { usageMonitor.Run(runCtx, usageRefreshInterval, usageQueryTimeout) })
 		activityMonitor.Run(runCtx, activityRefreshInterval, activityQueryTimeout)
+		monitors.Wait()
 	}, activityMonitor.SetIdle)
 	grokGate := newAgentGate(monitorContext, func(runCtx context.Context) {
 		grokMonitor.Run(runCtx, usageRefreshInterval, usageQueryTimeout)
 	}, nil)
-	defer func() {
-		codexUsageGate.Stop()
-		codexActivityGate.Stop()
-		grokGate.Stop()
-	}()
-
 	var codexRunning atomic.Pointer[bool]
 	var grokRunning atomic.Pointer[bool]
 	codexWatcher := codexusage.NewProcessWatcher()
@@ -73,8 +68,7 @@ func Run(ctx context.Context) error {
 		nextCodex := codexWatcher.IsRunning(probeCtx, now, false)
 		codexRunning.Store(nextCodex)
 		codexActive := nextCodex != nil && *nextCodex
-		codexUsageGate.SetActive(codexActive)
-		codexActivityGate.SetActive(codexActive)
+		codexGate.SetActive(codexActive)
 
 		prevGrok := grokRunning.Load()
 		nextGrok := grokWatcher.IsRunning(probeCtx, now, false)
@@ -85,7 +79,8 @@ func Run(ctx context.Context) error {
 			stateNotifier.Notify()
 		}
 	}
-	go func() {
+	var watchers sync.WaitGroup
+	watchers.Go(func() {
 		ticker := time.NewTicker(2 * time.Second)
 		defer ticker.Stop()
 		for {
@@ -98,7 +93,7 @@ func Run(ctx context.Context) error {
 			case <-ticker.C:
 			}
 		}
-	}()
+	})
 	codexSnapshot := func() quota.Snapshot {
 		snapshot := usageMonitor.Snapshot()
 		if running := codexRunning.Load(); running != nil {
@@ -126,7 +121,6 @@ func Run(ctx context.Context) error {
 		gravityQuotaGate = newAgentGate(monitorContext, func(runCtx context.Context) {
 			weeklyQuota.Run(runCtx, time.Minute, 8*time.Second)
 		}, nil)
-		defer gravityQuotaGate.Stop()
 		gravity.SetOnRunningChange(gravityQuotaGate.SetActive)
 		gravitySnapshot = func() antigravity.Snapshot {
 			snapshot := gravity.Snapshot()
@@ -134,16 +128,28 @@ func Run(ctx context.Context) error {
 			snapshot.WeeklyQuota = &weekly
 			return snapshot
 		}
-		go gravity.Run(monitorContext)
+		watchers.Go(func() { gravity.Run(monitorContext) })
 	}
+	defer func() {
+		stopMonitors()
+		watchers.Wait()
+		codexGate.Stop()
+		grokGate.Stop()
+		if gravityQuotaGate != nil {
+			gravityQuotaGate.Stop()
+		}
+	}()
 	port := os.Getenv("JUNIMO_BACKEND_PORT")
 	if port == "" {
 		port = defaultPort
 	}
 	address := "127.0.0.1:" + port
+	routes := http.NewServeMux()
+	routes.HandleFunc("POST "+hookPath, hookHandler(activityMonitor))
+	routes.Handle("/", newSurfaceHandlerWithLifecycle(codexSnapshot, activityMonitor.Snapshot, grokSnapshot, gravitySnapshot, stateNotifier, ctx.Done()))
 	server := &http.Server{
 		Addr:    address,
-		Handler: newSurfaceHandlerWithLifecycle(codexSnapshot, activityMonitor.Snapshot, grokSnapshot, gravitySnapshot, stateNotifier, ctx.Done()),
+		Handler: routes,
 	}
 	serverErrors := make(chan error, 1)
 	go func() {

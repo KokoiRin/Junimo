@@ -140,11 +140,6 @@ func (s *shortcutStore) compareAndSave(value appShortcuts) (appShortcuts, error)
 	return *s.current, nil
 }
 
-func (s *shortcutStore) save(value appShortcuts) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return s.persist(value)
-}
 func (s *shortcutStore) persist(value appShortcuts) error {
 	if err := validateShortcuts(value); err != nil {
 		return err

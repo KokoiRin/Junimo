@@ -3,7 +3,6 @@
 package codexusage
 
 import (
-	"encoding/json"
 	"errors"
 
 	"junimo/backend/internal/quota"
@@ -15,10 +14,6 @@ type rateLimitWindow struct {
 	ResetsAt           int64 `json:"resetsAt"`
 }
 
-type rateLimitsResponse struct {
-	Result rateLimitsResult `json:"result"`
-}
-
 type rateLimitsResult struct {
 	RateLimits          rateLimitBucket            `json:"rateLimits"`
 	RateLimitsByLimitID map[string]rateLimitBucket `json:"rateLimitsByLimitId"`
@@ -28,14 +23,6 @@ type rateLimitBucket struct {
 	LimitID   string           `json:"limitId"`
 	Primary   *rateLimitWindow `json:"primary"`
 	Secondary *rateLimitWindow `json:"secondary"`
-}
-
-func ParseRateLimits(data []byte) (quota.Snapshot, error) {
-	var response rateLimitsResponse
-	if err := json.Unmarshal(data, &response); err != nil {
-		return quota.Snapshot{}, err
-	}
-	return snapshotFromRateLimits(response.Result)
 }
 
 func snapshotFromRateLimits(result rateLimitsResult) (quota.Snapshot, error) {

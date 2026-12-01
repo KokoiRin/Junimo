@@ -53,6 +53,12 @@ scripts/run.sh
 scripts/run.sh --install
 ```
 
+### Codex 任务回调
+
+安装到“应用程序”后，将 [Junimo 的 Codex 回调配置](integrations/codex/hooks.json) 中的三组事件加入 `~/.codex/hooks.json`（自定义 `CODEX_HOME` 时使用该目录）。文件不存在时可直接复制。打开 Codex CLI，输入 `/hooks`，核对并信任调用 Junimo 的三个命令。
+
+开始信号会立刻点亮绿环。Stop 到达后，后端读取持久化的成功记录，再发送一次通知。中断只触发状态核对。命令只向本机 Junimo 转交事件类型、会话 ID 和轮次 ID。每次启动采集后，收到首个回调前按原有的 3 秒周期检查；收到回调后，空闲时每 8 秒补查一次，以找回漏掉的信号。
+
 ### Antigravity 完成提醒
 
 将 Junimo 安装到 `/Applications/Junimo.app` 后，把 [Junimo 的 Stop 配置](integrations/antigravity/hooks.json) 中的 `junimo-completion` 条目加入 `~/.gemini/config/hooks.json`。该文件尚不存在时，可直接将示例复制到该位置。任务正常结束且后台工作都已完成时，Junimo 会播放提示音并显示任务标题。点击横幅可打开 Antigravity。
@@ -231,3 +237,13 @@ scripts/build_app.sh  # 生成 .build/app/Junimo.app
 scripts/run.sh        # 构建并启动
 scripts/verify_ci.sh  # 运行完整本地验证
 ```
+
+### 本机性能检查
+
+第一次在装有 Codex、屏幕已解锁的 Mac 上运行 `scripts/verify_ci.sh --perf-baseline`。此后在同一工作区运行 `scripts/verify_ci.sh`，就会测量当前改动并与基线比较。性能采样约多用一分钟，平时使用 Junimo 没有额外的采样进程。只跑功能测试可用 `scripts/test.sh`。
+
+- 圆环测试在无焦点小窗中显示真实折叠视图，固定为一枚 50% 额度的 Codex 绿环。静止和转动各采三次，每次预热一秒再测五秒，比较进程 CPU 的中位数，并记录整轮测试的峰值常驻内存（RSS）。系统开启“减弱动态效果”时会提示无法测量转动。
+- 后台测试用独立的 Codex 子进程读取本机会话，保留 3 秒、6 秒两组定时扫描作对照。回调组另测 12 秒空闲期间的查询次数、子进程 CPU 和一次模拟 Stop 到确认完成的时间。测试记录只存在内存中。
+- CPU 以一个核心为 100%。当前间隔的指标或圆环 CPU 同时超过绝对与相对增幅时，验证会标出具体指标并返回失败。双倍间隔仅供观察。测试覆盖圆环和 Codex 活动采集，未覆盖 WindowServer、GPU、实际横幅上屏或快捷切换响应。
+
+原始样本在 `.build/perf/latest.json`，参照值在 `.build/perf/baseline.json`。普通验证保留原基线。可用 `scripts/verify_ci.sh --perf` 强制要求基线存在，避免清理构建目录后跳过比较。升级 macOS 或 Codex 后，可在检查结果后重新运行 `--perf-baseline` 建立新的参照。
