@@ -504,7 +504,7 @@ final class UsageVisualBackend: ShellBackendClient {
     }
 }
 
-// Codex（薄荷绿）、Grok Bot（金黄）与 Antigravity（紫）三个圆环均仅在各自运行时显示，未运行时即使已有额度缓存也应隐藏，折叠和展开的表现一致。
+// Codex（薄荷绿）、Grok Bot（杏橙）与 Antigravity（紫）三个圆环均仅在各自运行时显示，未运行时即使已有额度缓存也应隐藏，折叠和展开的表现一致。
 @MainActor
 func testUsageRingsRender(codexOpen: Bool, grokOpen: Bool, appOpen: Bool, working: Bool, codexPercent: Int? = 100, codexWindowMinutes: Int = 10080) async {
     let state = ShellState(backend: UsageVisualBackend(codexOpen: codexOpen, grokOpen: grokOpen, appOpen: appOpen, working: working,
@@ -525,7 +525,7 @@ func testUsageRingsRender(codexOpen: Bool, grokOpen: Bool, appOpen: Bool, workin
         var mint = 0
         var brightNeutral = 0
         var highlight = 0
-        var yellow = 0
+        var orange = 0
         var purple = 0
         for x in 0..<bitmap.pixelsWide {
             for y in 0..<bitmap.pixelsHigh {
@@ -535,7 +535,7 @@ func testUsageRingsRender(codexOpen: Bool, grokOpen: Bool, appOpen: Bool, workin
                 if color.greenComponent > 0.62 && color.redComponent < 0.44 && color.blueComponent < 0.72 { mint += 1 }
                 if minChannel > 0.85 && maxChannel - minChannel < 0.10 { brightNeutral += 1 }
                 if color.redComponent > 0.54 && color.greenComponent > 0.81 && color.greenComponent > color.blueComponent + 0.08 && color.blueComponent > color.redComponent + 0.05 { highlight += 1 }
-                if color.redComponent > 0.75 && color.greenComponent > 0.60 && color.blueComponent < 0.48 { yellow += 1 }
+                if color.redComponent > 0.75 && color.greenComponent > 0.60 && color.blueComponent < 0.48 { orange += 1 }
                 if color.redComponent > 0.5 && color.redComponent > color.greenComponent + 0.05 && color.blueComponent > color.redComponent + 0.06 { purple += 1 }
             }
         }
@@ -554,7 +554,7 @@ func testUsageRingsRender(codexOpen: Bool, grokOpen: Bool, appOpen: Bool, workin
                 guard showsWorkDot == (highlight > 0) else { fail("工作点显示异常，浅绿像素 \(highlight)") }
             }
         }
-        guard grokOpen ? yellow > 8 : yellow == 0 else { fail("unexpected Grok yellow ring visibility: grokOpen=\(grokOpen) yellow=\(yellow)") }
+        guard grokOpen ? orange > 8 : orange == 0 else { fail("unexpected Grok orange ring visibility: grokOpen=\(grokOpen) orange=\(orange)") }
         guard appOpen ? purple > 3 : purple == 0 else { fail("unexpected Antigravity purple ring visibility: appOpen=\(appOpen) purple=\(purple)") }
         guard codexOpen && grokOpen && appOpen else { continue }
         let suffix = working ? "working" : "idle"

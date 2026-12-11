@@ -74,6 +74,86 @@ done
 	}
 }
 
+// 周额度查询遇到 403 时保留同周期内的最近读数和原时间，重置或五分钟后失效，恢复成功后显示新额度。
+func TestClientPreservesRecentQuotaAcrossRefreshErrors(t *testing.T) {
+	dir := t.TempDir()
+	executable := filepath.Join(dir, "fake-codex")
+	response := filepath.Join(dir, "response.json")
+	script := `#!/bin/sh
+while IFS= read -r line; do
+	case "$line" in
+	  *'"method":"initialize"'*)
+	      printf '%s\n' '{"id":0,"result":{"userAgent":"fake"}}'
+	      ;;
+	  *'account/rateLimits/read'*)
+	      id=$(printf '%s\n' "$line" | sed -n 's/^{"id":\([0-9]*\),.*/\1/p')
+	      printf '{"id":%s,%s}\n' "$id" "$(cat "` + response + `")"
+	      ;;
+	esac
+done
+`
+	if err := os.WriteFile(executable, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	session := codexappserver.NewSession(executable)
+	t.Cleanup(session.Close)
+	client := NewClient(session)
+	now := time.Date(2026, 12, 11, 12, 0, 0, 0, time.UTC)
+	client.now = func() time.Time { return now }
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	query := func(payload string) (quota.Snapshot, error) {
+		t.Helper()
+		if err := os.WriteFile(response, []byte(payload), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		return client.Query(ctx)
+	}
+	const forbidden = `"error":{"code":-32603,"message":"usage failed: 403 Forbidden; body=<html>denied</html>"}`
+	expectUnavailable := func() {
+		t.Helper()
+		_, err := query(forbidden)
+		if err == nil || err.Error() != "usage failed: 403 Forbidden" {
+			t.Fatalf("expected unavailable quota with a concise 403 error, got %v", err)
+		}
+	}
+	expectAvailable := func(snapshot quota.Snapshot, err error, remaining int, fetched time.Time, stale bool) {
+		t.Helper()
+		if err != nil || snapshot.Status != quota.StatusAvailable || snapshot.Primary == nil ||
+			snapshot.Primary.RemainingPercent != remaining || snapshot.RefreshedAt != fetched.Format(time.RFC3339) ||
+			(snapshot.Message != "") != stale || strings.Contains(snapshot.Message, "<html>") {
+			t.Fatalf("unexpected quota snapshot: %+v, error: %v", snapshot, err)
+		}
+	}
+
+	expectUnavailable()
+	fetched := now
+	snapshot, err := query(fmt.Sprintf(`"result":{"rateLimits":{"primary":{"usedPercent":89,"windowDurationMins":10080,"resetsAt":%d}}}`, now.Add(2*time.Minute).Unix()))
+	expectAvailable(snapshot, err, 11, fetched, false)
+	now = now.Add(time.Minute)
+	snapshot, err = query(forbidden)
+	expectAvailable(snapshot, err, 11, fetched, true)
+	now = now.Add(time.Minute)
+	expectUnavailable()
+
+	const recovered = `"result":{"rateLimits":{"primary":{"usedPercent":78,"windowDurationMins":10080}}}`
+	fetched = now
+	snapshot, err = query(recovered)
+	expectAvailable(snapshot, err, 22, fetched, false)
+	now = fetched.Add(staleQuotaGrace - time.Second)
+	snapshot, err = query(forbidden)
+	expectAvailable(snapshot, err, 22, fetched, true)
+	now = fetched.Add(staleQuotaGrace)
+	expectUnavailable()
+
+	snapshot, err = query(recovered)
+	expectAvailable(snapshot, err, 22, now, false)
+	if _, err := query(`"result":{"rateLimits":{"primary":{"usedPercent":0,"windowDurationMins":300}}}`); err == nil {
+		t.Fatal("a successful response without a weekly window must invalidate the old quota")
+	}
+	expectUnavailable()
+}
+
 // 周窗口异常返回已用 105% 或 -5% 时，剩余量应分别限制在 0% 和 100%。
 func TestParseRateLimitsClampsUnexpectedPercentages(t *testing.T) {
 	for _, test := range []struct{ used, remaining int }{{105, 0}, {-5, 100}} {

@@ -354,15 +354,15 @@ struct UsageRingPalette {
     let workingHead: Color
 
     static let codex = UsageRingPalette(
-        idle: Color(red: 0.27, green: 0.755, blue: 0.49),
+        idle: Color(red: 73/255, green: 218/255, blue: 147/255),
         workingHead: Color(red: 0.68, green: 0.93, blue: 0.78)
     )
     static let grok = UsageRingPalette(
-        idle: Color(red: 0.80, green: 0.68, blue: 0.36),
-        workingHead: Color(red: 0.95, green: 0.86, blue: 0.62)
+        idle: Color(red: 243/255, green: 173/255, blue: 98/255),
+        workingHead: Color(red: 252/255, green: 207/255, blue: 156/255)
     )
     static let antigravity = UsageRingPalette(
-        idle: Color(red: 0.70, green: 0.62, blue: 0.83),
+        idle: Color(red: 170/255, green: 125/255, blue: 220/255),
         workingHead: Color(red: 0.96, green: 0.93, blue: 1.0)
     )
 }
