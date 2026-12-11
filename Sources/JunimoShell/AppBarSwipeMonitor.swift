@@ -1,7 +1,7 @@
 import AppKit
 import ApplicationServices
 
-// 只解释触控板事件：一个 Command 横滑最多产生一次方向，惯性只消费、不重复触发。
+// 触控板横滑每次手势最多切换一次；鼠标滚轮按独立的滚动事件切换。
 struct AppBarSwipeRecognizer {
     private var captured = false
     private var decided = true
@@ -9,6 +9,13 @@ struct AppBarSwipeRecognizer {
     private var travel: CGFloat = 0
 
     mutating func handle(_ event: NSEvent, enabled: Bool) -> (consume: Bool, direction: Int?) {
+        if event.phase.isEmpty && event.momentumPhase.isEmpty {
+            guard enabled, event.modifierFlags.contains(.command), !event.hasPreciseScrollingDeltas,
+                  abs(event.scrollingDeltaY) > abs(event.scrollingDeltaX) else { return (false, nil) }
+            // 和横滑一样，按设备上的动作方向切换，不受“自然滚动”设置影响。
+            let delta = event.isDirectionInvertedFromDevice ? event.scrollingDeltaY : -event.scrollingDeltaY
+            return (true, delta > 0 ? 1 : -1)
+        }
         if event.phase.contains(.began) || event.phase.contains(.mayBegin) {
             self = Self()
         }
@@ -17,11 +24,10 @@ struct AppBarSwipeRecognizer {
             if event.momentumPhase.contains(.ended) { self = Self() }
             return (consume, nil)
         }
-        // 普通鼠标滚轮没有手势阶段；也不在普通滚动中途按下 Command 时接管。
+        // 普通触控板滚动开始后，中途按下 Command 不会接管手势。
         if event.phase.contains(.began) || event.phase.contains(.mayBegin) {
             decided = !enabled || !event.modifierFlags.contains(.command) || !event.hasPreciseScrollingDeltas
         }
-        guard !event.phase.isEmpty else { return (false, nil) }
         if !enabled || !event.modifierFlags.contains(.command) {
             decided = true
             fired = true

@@ -92,7 +92,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         menu.addItem(.separator())
         menu.addItem(NSMenuItem(title: "显示应用栏", action: #selector(toggleAppBar), keyEquivalent: ""))
         menu.addItem(NSMenuItem(title: "管理常用应用…", action: #selector(manageAppShortcuts), keyEquivalent: ""))
-        menu.addItem(NSMenuItem(title: "Command＋双指滑动切换", action: #selector(toggleCommandSwipe), keyEquivalent: ""))
+        menu.addItem(NSMenuItem(title: AppBarController.commandSwipeMenuTitle, action: #selector(toggleCommandSwipe), keyEquivalent: ""))
         menu.addItem(.separator())
         menu.delegate = self
         menu.addItem(NSMenuItem(title: "Quit Junimo", action: #selector(quitFromMenu), keyEquivalent: "q"))
@@ -107,7 +107,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     func menuNeedsUpdate(_ menu: NSMenu) {
         menu.items.first { $0.action == #selector(toggleHoverExpansion) }?.state = shellState?.hoverExpansionEnabled == true ? .on : .off
         guard let presentation = appBarController?.presentation else { return }
-        menu.items.first { $0.action == #selector(toggleCommandSwipe) }?.title = appBarController?.swipeMenuTitle ?? "Command＋双指滑动切换"
+        menu.items.first { $0.action == #selector(toggleCommandSwipe) }?.title =
+            appBarController?.swipeMenuTitle ?? AppBarController.commandSwipeMenuTitle
         menu.items.first { $0.action == #selector(toggleAppBar) }?.state = presentation.enabled ? .on : .off
     }
 

@@ -13,6 +13,7 @@ final class AppBarPanel: NSPanel {
 
 @MainActor
 final class AppBarController: NSObject {
+    static let commandSwipeMenuTitle = "Command＋滑动或滚轮切换"
     let store: AppShortcutsStore
     let presentation: AppBarPresentation
     var isVisible: Bool { panel.isVisible }
@@ -26,8 +27,9 @@ final class AppBarController: NSObject {
     private var swipeTask: Task<Void, Never>?
     private var swipeEnabled = UserDefaults.standard.object(forKey: "appBar.commandSwipe") as? Bool ?? true
     var swipeMenuTitle: String {
-        if !swipeEnabled { return "启用 Command＋双指滑动切换" }
-        return swipeMonitor.isRunning ? "关闭 Command＋双指滑动切换" : "恢复 Command＋双指滑动切换…"
+        let title = Self.commandSwipeMenuTitle
+        if !swipeEnabled { return "启用 \(title)" }
+        return swipeMonitor.isRunning ? "关闭 \(title)" : "恢复 \(title)…"
     }
     private var manager: NSWindow?
     private var observations: Set<AnyCancellable> = []

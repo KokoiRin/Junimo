@@ -362,7 +362,7 @@ func testApplicationReopenIncludesFrontmostApplication() async {
 
 func swipeEvent(x: Int32, y: Int32 = 0, phase: Int64 = 2, momentum: Int64 = 0,
                 command: Bool = true, precise: Bool = true) -> NSEvent {
-    let raw = CGEvent(scrollWheelEvent2Source: nil, units: .pixel, wheelCount: 2,
+    let raw = CGEvent(scrollWheelEvent2Source: nil, units: precise ? .pixel : .line, wheelCount: 2,
                       wheel1: y, wheel2: x, wheel3: 0)!
     raw.flags = command ? .maskCommand : []
     raw.setIntegerValueField(.scrollWheelEventIsContinuous, value: precise ? 1 : 0)
@@ -389,7 +389,7 @@ func testCommandSwipeConsumesOneGesture() {
     }
 }
 
-// 普通滚动、Command 竖滑、鼠标滚轮和不可切换的面板都不拦截，滚动中途按 Command 或取消手势也不能切应用。
+// 应用栏放行普通滚动、Command 触控板竖滑和 Command 鼠标横向滚动，不可切换时也放行，滚动中途按 Command 或取消手势都不能切应用。
 func testCommandSwipeLeavesOtherInputAlone() {
     for event in [swipeEvent(x: -40, phase: 1, command: false), swipeEvent(x: 0, y: -40, phase: 1),
                   swipeEvent(x: -40, phase: 0, precise: false)] {
@@ -405,6 +405,24 @@ func testCommandSwipeLeavesOtherInputAlone() {
     var cancelled = AppBarSwipeRecognizer()
     _ = cancelled.handle(swipeEvent(x: -10, phase: 1), enabled: true)
     guard cancelled.handle(swipeEvent(x: -50, phase: 8), enabled: true).direction == nil else { fail("cancelled gesture must not switch") }
+}
+
+// 按住 Command 时，连续向下滚动两次各选中下一个应用，向上滚动选中上一个；普通滚动、无位移和应用栏不可切换时都放行。
+func testCommandMouseWheelSwitchesApplications() {
+    var recognizer = AppBarSwipeRecognizer()
+    for (delta, expected): (Int32, Int) in [(-1, 1), (-2, 1), (1, -1)] {
+        let event = swipeEvent(x: 0, y: delta, phase: 0, precise: false)
+        let result = recognizer.handle(event, enabled: true)
+        guard result.consume && result.direction == expected else { fail("vertical wheel motion should select one app in its direction") }
+    }
+    for (event, enabled) in [
+        (swipeEvent(x: 0, y: -1, phase: 0, command: false, precise: false), true),
+        (swipeEvent(x: 0, y: 0, phase: 0, precise: false), true),
+        (swipeEvent(x: 0, y: -1, phase: 0, precise: false), false),
+    ] {
+        let result = recognizer.handle(event, enabled: enabled)
+        guard !result.consume && result.direction == nil else { fail("unused wheel events must pass through") }
+    }
 }
 
 @MainActor
@@ -621,6 +639,7 @@ Task { @MainActor in
     testSwipePermissionRecovery()
     testCommandSwipeConsumesOneGesture()
     testCommandSwipeLeavesOtherInputAlone()
+    testCommandMouseWheelSwitchesApplications()
     await testApplicationReopenIncludesFrontmostApplication()
     await testAppBarLayoutAndActiveHighlight()
     testAppBarDistinguishesMissingWindowsFromFailedRead()
