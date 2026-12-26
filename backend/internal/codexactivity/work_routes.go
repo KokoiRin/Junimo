@@ -24,10 +24,12 @@ type workRoutes struct {
 }
 
 type workRouteState struct {
-	observed time.Time
-	active   bool
-	windowID string
-	threadID string
+	observed  time.Time
+	active    bool
+	windowID  string
+	browserID string // 浏览器重新分配的标识，原标识仍作为 routes 的键接收撤销。
+	chatID    string // ChatGPT 对话，与实际执行任务的 Codex 线程不同。
+	threadID  string
 }
 
 func (w *workRoutes) working(now time.Time) bool {
@@ -127,40 +129,67 @@ func (w *workRoutes) readLog(path string, first time.Time) {
 }
 
 func (w *workRoutes) observe(line []byte, first time.Time) {
-	const registry = " info [browser-session-registry] IAB_LIFECYCLE "
-	const completed = " info [electron-message-handler] [desktop-notifications] received turn-complete "
-	entry := strings.TrimSpace(string(line))
-	ts, message, found := strings.Cut(entry, registry)
-	isCompletion := false
-	if !found {
-		ts, message, isCompletion = strings.Cut(entry, completed)
-		if !isCompletion {
-			return
-		}
+	const registry = "[browser-session-registry] IAB_LIFECYCLE "
+	const handler = "[electron-message-handler] "
+	const completed = handler + "[desktop-notifications] received turn-complete "
+	const owner = handler + "IAB_LIFECYCLE received browser sidebar owner sync "
+	const refresh = handler + "chatgpt_conversation_refetch_completed "
+	ts, message, found := strings.Cut(strings.TrimSpace(string(line)), " info ")
+	if !found || (!strings.HasPrefix(message, registry) && !strings.HasPrefix(message, handler)) {
+		return
 	}
 	stamp, err := time.Parse(time.RFC3339Nano, ts)
 	if err != nil || stamp.Before(first) {
 		return
 	}
-	if isCompletion || strings.HasPrefix(message, "removed browser session window ") {
+	switch {
+	case strings.HasPrefix(message, completed):
 		thread := logField(message, "conversationId")
-		window := logField(message, "windowId")
-		for id, route := range w.routes {
-			if stamp.Before(route.observed) {
-				continue
-			}
-			if (isCompletion && thread != "" && thread == route.threadID) ||
-				(!isCompletion && window != "" && window == route.windowID) {
-				w.routes[id] = workRouteState{observed: stamp}
-			}
+		w.finish(stamp, func(r workRouteState) bool { return thread != "" && thread == r.threadID })
+		return
+	case strings.HasPrefix(message, refresh):
+		// 没有 turn-complete 时，只采信已应用到当前对话的空闲状态。
+		chat := logField(message, "conversationId")
+		if chat != "" && logField(message, "currentNodeApplied") == "true" && logField(message, "statusAfter") == "idle" {
+			w.finish(stamp, func(r workRouteState) bool { return chat == r.chatID })
+		}
+		return
+	case strings.HasPrefix(message, owner):
+		chat, ok := strings.CutPrefix(logField(message, "ownerRoutePath"), "/c/")
+		if !ok || chat == "" || strings.ContainsAny(chat, "%:/?#") {
+			return
+		}
+		id, route, ok := w.browserRoute(logField(message, "conversationId"), logField(message, "windowId"), stamp)
+		if ok && route.chatID == "" {
+			route.chatID = chat
+			route.observed = stamp
+			w.routes[id] = route
 		}
 		return
 	}
-	if strings.HasPrefix(message, "bound local Work Codex session route ") {
-		id := logField(message, "browserConversationId")
-		route := w.routes[id]
-		if route.active && !stamp.Before(route.observed) {
-			route.threadID = logField(message, "conversationId")
+
+	message, found = strings.CutPrefix(message, registry)
+	if !found {
+		return
+	}
+	switch {
+	case strings.HasPrefix(message, "removed browser session window "):
+		window := logField(message, "windowId")
+		w.finish(stamp, func(r workRouteState) bool { return window != "" && window == r.windowID })
+		return
+	case strings.HasPrefix(message, "reassigned browser use route "):
+		id, route, ok := w.browserRoute(logField(message, "sourceConversationId"), logField(message, "sourceWindowId"), stamp)
+		target := logField(message, "targetConversationId")
+		window := logField(message, "targetWindowId")
+		if ok && target != "" && window != "" {
+			route.browserID, route.windowID, route.observed = target, window, stamp
+			w.routes[id] = route
+		}
+		return
+	case strings.HasPrefix(message, "bound local Work Codex session route "):
+		id, route, ok := w.browserRoute(logField(message, "browserConversationId"), logField(message, "windowId"), stamp)
+		if thread := logField(message, "conversationId"); ok && thread != "" {
+			route.threadID = thread
 			route.observed = stamp
 			w.routes[id] = route
 		}
@@ -177,6 +206,26 @@ func (w *workRoutes) observe(line []byte, first time.Time) {
 	// 分卷可能按文件名乱序出现，旧记录不能覆盖已经读到的后续动作。
 	if !stamp.Before(w.routes[id].observed) {
 		w.routes[id] = workRouteState{observed: stamp, active: action == "prepared", windowID: logField(message, "windowId")}
+	}
+}
+
+func (w *workRoutes) browserRoute(browser, window string, stamp time.Time) (string, workRouteState, bool) {
+	for id, route := range w.routes {
+		if !route.active || stamp.Before(route.observed) || (window != "" && route.windowID != "" && window != route.windowID) {
+			continue
+		}
+		if browser != "" && (browser == id || browser == route.browserID) {
+			return id, route, true
+		}
+	}
+	return "", workRouteState{}, false
+}
+
+func (w *workRoutes) finish(stamp time.Time, matches func(workRouteState) bool) {
+	for id, route := range w.routes {
+		if route.active && !stamp.Before(route.observed) && matches(route) {
+			w.routes[id] = workRouteState{observed: stamp}
+		}
 	}
 }
 

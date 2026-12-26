@@ -85,3 +85,64 @@ func TestBoundWorkCompletionAndWindowClose(t *testing.T) {
 		t.Fatal("已经完成的绑定会话还在转")
 	}
 }
+
+// 同一窗口的两个 Work 会话换号后，只有对应对话刷新为空闲或对应执行线程完成时，才应分别停转。
+func TestReassignedWorkRoutes(t *testing.T) {
+	now := time.Now()
+	w := workRoutes{routes: make(map[string]workRouteState)}
+	event := func(seconds int, text string) {
+		w.observe([]byte(now.Add(time.Duration(seconds)*time.Second).Format(time.RFC3339Nano)+" info "+text), now)
+	}
+	const registry = "[browser-session-registry] IAB_LIFECYCLE "
+	const owner = "[electron-message-handler] IAB_LIFECYCLE received browser sidebar owner sync "
+	const refresh = "[electron-message-handler] chatgpt_conversation_refetch_completed reason=explicit_update rendererWindowId=1 "
+	const complete = "[electron-message-handler] [desktop-notifications] received turn-complete conversationId="
+	for _, id := range []string{"a", "b"} {
+		event(0, registry+"prepared local Work session route conversationId=local-chatgpt:"+id+" windowId=1")
+		event(1, registry+"reassigned browser use route sourceConversationId=local-chatgpt:"+id+" sourceWindowId=1 targetConversationId=client-new-thread:"+id+" targetWindowId=1")
+		event(2, owner+"conversationId=client-new-thread:"+id+" ownerRoutePath=/c/local-chatgpt%3A"+id+" windowId=1")
+		event(3, owner+"conversationId=client-new-thread:"+id+" ownerRoutePath=/c/chat-"+id+" windowId=1")
+		event(4, registry+"bound local Work Codex session route browserConversationId=client-new-thread:"+id+" conversationId=thread-"+id+" windowId=1")
+	}
+	event(5, refresh+"conversationId=chat-a currentNodeApplied=true statusAfter=active-tpp-turn")
+	event(6, refresh+"conversationId=chat-a currentNodeApplied=false statusAfter=idle")
+	event(7, refresh+"conversationId=other currentNodeApplied=true statusAfter=idle")
+	event(2, refresh+"conversationId=chat-a currentNodeApplied=true statusAfter=idle")
+	if !w.routes["local-chatgpt:a"].active || !w.routes["local-chatgpt:b"].active {
+		t.Fatal("进行中、未应用、无关或过期的刷新不能结束 Work 会话")
+	}
+	event(8, refresh+"conversationId=chat-a currentNodeApplied=true statusAfter=idle")
+	if w.routes["local-chatgpt:a"].active || !w.routes["local-chatgpt:b"].active {
+		t.Fatal("对话 a 已恢复空闲，只有并行会话 b 应继续转")
+	}
+	event(9, complete+"thread-b")
+	if w.routes["local-chatgpt:b"].active {
+		t.Fatal("通过新标识绑定的执行线程完成后仍在转")
+	}
+}
+
+// Work 跨窗口换号后旧窗口关闭不影响任务，原标识仍可撤销，再次准备时不能沿用上轮的完成信号。
+func TestReassignedWorkCancellation(t *testing.T) {
+	now := time.Now()
+	w := workRoutes{routes: make(map[string]workRouteState)}
+	event := func(text string) {
+		w.observe([]byte(now.Format(time.RFC3339Nano)+" info [browser-session-registry] IAB_LIFECYCLE "+text), now)
+	}
+	const prepare = "prepared local Work session route conversationId=local-chatgpt:a windowId=1"
+	event(prepare)
+	event("reassigned browser use route sourceConversationId=local-chatgpt:a sourceWindowId=1 targetConversationId=client-new-thread:a targetWindowId=2")
+	event("removed browser session window windowId=1")
+	if !w.routes["local-chatgpt:a"].active {
+		t.Fatal("旧窗口关闭误停了已迁移的会话")
+	}
+	event("canceled local Work session route conversationId=local-chatgpt:a windowId=1")
+	if w.routes["local-chatgpt:a"].active {
+		t.Fatal("原标识撤销未生效")
+	}
+	event(prepare)
+	event("bound local Work Codex session route browserConversationId=client-new-thread:a conversationId=old windowId=2")
+	w.observe([]byte(now.Format(time.RFC3339Nano)+" info [electron-message-handler] [desktop-notifications] received turn-complete conversationId=old"), now)
+	if !w.routes["local-chatgpt:a"].active {
+		t.Fatal("上一轮完成误停了新任务")
+	}
+}
