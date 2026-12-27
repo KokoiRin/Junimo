@@ -126,6 +126,7 @@ public final class ShellState: ObservableObject {
     }
 
     private func clearTransientWorkingState() {
+        if surfaceState.activity.approvalThreadId != nil { surfaceState.activity.approvalThreadId = nil }
         if surfaceState.activity.isWorking == true { surfaceState.activity.isWorking = nil }
         if surfaceState.codex.isAppRunning != nil { surfaceState.codex.isAppRunning = nil }
         if surfaceState.grok.isAppRunning != nil { surfaceState.grok.isAppRunning = nil }

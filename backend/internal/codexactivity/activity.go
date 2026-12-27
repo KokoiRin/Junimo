@@ -59,10 +59,11 @@ type CompletionEvent struct {
 
 // Snapshot 是后端组合状态公开的 Codex 活动快照。
 type Snapshot struct {
-	IsWorking       bool             `json:"isWorking"`
-	Status          Status           `json:"status"`
-	CompletionEvent *CompletionEvent `json:"completionEvent,omitempty"`
-	Message         string           `json:"message,omitempty"`
+	IsWorking        bool             `json:"isWorking"`
+	ApprovalThreadID string           `json:"approvalThreadId,omitempty"`
+	Status           Status           `json:"status"`
+	CompletionEvent  *CompletionEvent `json:"completionEvent,omitempty"`
+	Message          string           `json:"message,omitempty"`
 }
 
 type scanner interface {
@@ -85,18 +86,22 @@ type Monitor struct {
 	hooksSeen           bool
 	recheckWorkingUntil time.Time
 	wake                chan struct{}
+	approvals           map[string]approvalRequest
+	approvalWake        chan struct{}
 }
 
 // NewMonitor 创建尚未完成首次基线扫描的活动监控器。
 func NewMonitor(source scanner) *Monitor {
 	return &Monitor{
-		scanner:  source,
-		starts:   make(map[string]hookTurn),
-		stops:    make(map[string]hookTurn),
-		wake:     make(chan struct{}, 1),
-		now:      time.Now,
-		seen:     make(map[string]int64),
-		snapshot: Snapshot{Status: StatusLoading},
+		scanner:      source,
+		starts:       make(map[string]hookTurn),
+		stops:        make(map[string]hookTurn),
+		wake:         make(chan struct{}, 1),
+		approvals:    make(map[string]approvalRequest),
+		approvalWake: make(chan struct{}, 1),
+		now:          time.Now,
+		seen:         make(map[string]int64),
+		snapshot:     Snapshot{Status: StatusLoading},
 	}
 }
 
@@ -112,9 +117,13 @@ func (monitor *Monitor) SetIdle() {
 	monitor.mu.Lock()
 	clear(monitor.starts)
 	clear(monitor.stops)
+	clear(monitor.approvals)
 	monitor.hooksSeen = false
 	monitor.recheckWorkingUntil = time.Time{}
 	notify := monitor.setWorkingLocked(false)
+	if monitor.publishApprovalLocked() {
+		notify = monitor.onChange
+	}
 	monitor.mu.Unlock()
 	if notify != nil {
 		notify()
@@ -218,6 +227,10 @@ func (monitor *Monitor) Refresh(ctx context.Context) {
 	candidates := latestIdleCompletionEvents(threads)
 	for index := range candidates {
 		event := candidates[index]
+		if request, ok := monitor.approvals[event.ThreadID]; ok && request.turn == event.ID {
+			delete(monitor.approvals, event.ThreadID)
+			monitor.publishApprovalLocked()
+		}
 		if _, exists := monitor.seen[event.ID]; exists {
 			continue
 		}
@@ -250,7 +263,7 @@ func (monitor *Monitor) Refresh(ctx context.Context) {
 }
 
 func activitySnapshotsEqual(a, b Snapshot) bool {
-	if a.IsWorking != b.IsWorking || a.Status != b.Status || a.Message != b.Message {
+	if a.IsWorking != b.IsWorking || a.ApprovalThreadID != b.ApprovalThreadID || a.Status != b.Status || a.Message != b.Message {
 		return false
 	}
 	if a.CompletionEvent == nil || b.CompletionEvent == nil {
@@ -309,6 +322,9 @@ func isFreshCompletion(event CompletionEvent, now int64) bool {
 
 // Run 持续刷新活动状态，直到本轮采集被取消。
 func (monitor *Monitor) Run(ctx context.Context, refreshInterval time.Duration, queryTimeout time.Duration) {
+	var workers sync.WaitGroup
+	workers.Go(func() { monitor.watchApprovals(ctx) })
+	defer workers.Wait()
 	for {
 		queryContext, cancel := context.WithTimeout(ctx, queryTimeout)
 		monitor.Refresh(queryContext)

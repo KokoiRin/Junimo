@@ -243,6 +243,11 @@ public struct QuickLauncher {
         self.workspace = workspace
     }
 
+    public func openCodexTask(threadID: String) {
+        if let url = CodexTaskLink.url(threadID: threadID), workspace.openURL(url) { return }
+        _ = workspace.openApplication(bundleIdentifier: CodexTaskLink.bundleIdentifier)
+    }
+
     @discardableResult
     public func open(_ command: QuickLaunchCommand) -> Bool {
         switch command.destination {

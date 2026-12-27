@@ -16,6 +16,9 @@ type Hook struct {
 var hookID = regexp.MustCompile(`^[a-zA-Z0-9_-]{1,128}$`)
 
 func (h Hook) Valid() bool {
+	if h.Event == "PermissionRequest" {
+		return writerLockName.MatchString(h.Thread+".lock") && hookID.MatchString(h.Turn)
+	}
 	return (h.Event == "UserPromptSubmit" || h.Event == "Stop" || h.Event == "Interrupt") &&
 		hookID.MatchString(h.Thread) && hookID.MatchString(h.Turn)
 }
@@ -32,9 +35,34 @@ func (m *Monitor) ObserveHook(h Hook) {
 	}
 	m.mu.Lock()
 	now := m.now()
+	if h.Event == "PermissionRequest" {
+		_, finished := m.seen[h.Turn]
+		_, stopping := m.stops[h.Turn]
+		if !finished && !stopping {
+			request := approvalRequest{turn: h.Turn, since: now}
+			for thread, pending := range m.approvals {
+				if thread != h.Thread {
+					pending.concurrent, request.concurrent = true, true
+					m.approvals[thread] = pending
+				}
+			}
+			m.approvals[h.Thread] = request
+			select {
+			case m.approvalWake <- struct{}{}:
+			default:
+			}
+		}
+		m.mu.Unlock()
+		return
+	}
 	m.hooksSeen = true
 	m.pruneHooks(now)
 	previous := m.snapshot.IsWorking
+	request, waiting := m.approvals[h.Thread]
+	if waiting && ((h.Event == "UserPromptSubmit" && request.turn != h.Turn) ||
+		(h.Event != "UserPromptSubmit" && request.turn == h.Turn)) {
+		delete(m.approvals, h.Thread)
+	}
 	switch h.Event {
 	case "UserPromptSubmit":
 		_, finished := m.seen[h.Turn]
@@ -67,7 +95,7 @@ func (m *Monitor) ObserveHook(h Hook) {
 			}
 		}
 	}
-	changed := previous != m.snapshot.IsWorking
+	changed := m.publishApprovalLocked() || previous != m.snapshot.IsWorking
 	notify := m.onChange
 	m.mu.Unlock()
 	if changed && notify != nil {

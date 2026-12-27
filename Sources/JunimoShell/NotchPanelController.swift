@@ -12,6 +12,8 @@ final class JunimoPanel: NSPanel {
 }
 
 private final class NotchHostingView: NSHostingView<JunimoSurfaceView> {
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+
     override func menu(for event: NSEvent) -> NSMenu? {
         super.menu(for: event) ?? menu
     }

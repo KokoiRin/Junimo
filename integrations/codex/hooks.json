@@ -12,6 +12,17 @@
         ]
       }
     ],
+    "PermissionRequest": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "/Applications/Junimo.app/Contents/MacOS/junimo-backend codex-hook",
+            "timeout": 1
+          }
+        ]
+      }
+    ],
     "Stop": [
       {
         "hooks": [

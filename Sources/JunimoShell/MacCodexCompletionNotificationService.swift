@@ -117,10 +117,7 @@ final class MacCodexCompletionNotificationService {
     }
 
     private func openCodexTask(threadID: String) {
-        if let taskURL = CodexTaskLink.url(threadID: threadID), workspace.openURL(taskURL) {
-            return
-        }
-        _ = workspace.openApplication(bundleIdentifier: CodexTaskLink.bundleIdentifier)
+        QuickLauncher(workspace: workspace).openCodexTask(threadID: threadID)
     }
 
     private func dismiss(_ panel: NSPanel) {

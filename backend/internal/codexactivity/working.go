@@ -45,14 +45,22 @@ func (client *Client) IsWorking(ctx context.Context) bool {
 	return client.readWriterActivity(ctx) || desktopActive
 }
 
-func (client *Client) readWriterActivity(ctx context.Context) bool {
+func codexHome() string {
 	home := os.Getenv("CODEX_HOME")
 	if home == "" {
 		userHome, err := os.UserHomeDir()
 		if err != nil {
-			return false
+			return ""
 		}
 		home = filepath.Join(userHome, ".codex")
+	}
+	return home
+}
+
+func (client *Client) readWriterActivity(ctx context.Context) bool {
+	home := codexHome()
+	if home == "" {
+		return false
 	}
 	dir := filepath.Join(home, "thread-writer-locks")
 	entries, err := os.ReadDir(dir)

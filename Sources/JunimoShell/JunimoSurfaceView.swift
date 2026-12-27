@@ -42,7 +42,7 @@ struct JunimoSurfaceView: View {
         }
     }
 
-    // expanded 直接呈现用量、最近完成与快捷入口，不保留功能页导航。
+    // 展开时把等待授权的入口放在任务状态处，不挤占用量卡片。
     private var expanded: some View {
         VStack(alignment: .leading, spacing: 0) {
             HStack(spacing: 14) {
@@ -51,10 +51,14 @@ struct JunimoSurfaceView: View {
                 VStack(alignment: .leading, spacing: 4) {
                     Text("Junimo")
                         .font(.system(size: JunimoTypography.pageTitle, weight: .semibold))
-                    Text(activitySummary)
-                        .font(.system(size: JunimoTypography.caption, weight: .medium))
-                        .foregroundStyle(activityColor.opacity(0.78))
-                        .lineLimit(1)
+                    if let thread = approvalThread {
+                        approvalButton(thread: thread, expanded: true)
+                    } else {
+                        Text(activitySummary)
+                            .font(.system(size: JunimoTypography.caption, weight: .medium))
+                            .foregroundStyle(activityColor.opacity(0.78))
+                            .lineLimit(1)
+                    }
                 }
                 Spacer()
                 HStack(spacing: 8) {
@@ -163,7 +167,36 @@ struct JunimoSurfaceView: View {
         Self.antigravityLogger.notice("Antigravity working ring appeared expanded=\(state.isExpanded) reduced_motion=\(reduceMotion)")
     }
 
-    private var codexWorking: Bool { state.surfaceState.activity.isWorking == true }
+    private var approvalThread: String? {
+        state.surfaceState.showsCodex ? state.surfaceState.activity.approvalThreadId : nil
+    }
+
+    private var codexWorking: Bool { state.surfaceState.activity.isWorking == true && approvalThread == nil }
+
+    private func approvalButton(thread: String, expanded: Bool) -> some View {
+        Button {
+            launcher.openCodexTask(threadID: thread)
+        } label: {
+            HStack(spacing: 5) {
+                Image(systemName: "exclamationmark.circle.fill")
+                    .symbolRenderingMode(.palette)
+                    .foregroundStyle(.black, Color(red: 1, green: 0.78, blue: 0.22))
+                    .font(.system(size: ringDiameter, weight: .semibold))
+                    .frame(width: ringDiameter, height: ringDiameter)
+                if expanded {
+                    Text("等待授权 ↗")
+                        .font(.system(size: JunimoTypography.caption, weight: .semibold))
+                        .foregroundStyle(.yellow)
+                        .lineLimit(1)
+                }
+            }
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .help("打开等待授权的 Codex 会话")
+        .accessibilityLabel("打开等待授权的 Codex 会话")
+        .accessibilityIdentifier("codex.approval")
+    }
     private var codexWeeklyUsage: CodexUsageSnapshot {
         let usage = state.surfaceState.codex
         // 旧版 v7 后端可能仍在 primary 中返回 5 小时额度。
@@ -251,7 +284,9 @@ struct JunimoSurfaceView: View {
 
     private var agentUsageCapsule: some View {
         HStack(spacing: 8) {
-            if state.surfaceState.showsCodex {
+            if let thread = approvalThread {
+                approvalButton(thread: thread, expanded: false)
+            } else if state.surfaceState.showsCodex {
                 compactUsage(name: "Codex", usage: codexWeeklyUsage, palette: .codex, working: codexWorking, quotaTitle: "Codex 周额度")
             }
             if state.surfaceState.showsGrok {
@@ -331,10 +366,7 @@ struct JunimoSurfaceView: View {
         case .unavailable:
             return "任务提醒暂不可用"
         case .available:
-            if let event = state.surfaceState.activity.completionEvent {
-                return "最近完成：\(event.title)"
-            }
-            return "任务完成后会用特别声音提醒你"
+            return "Codex 空闲"
         }
     }
 

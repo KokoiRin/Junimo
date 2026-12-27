@@ -142,6 +142,18 @@ final class FakeWorkspace: QuickLaunchOpening {
     }
 }
 
+// 旧快照不显示授权入口，新快照仅多出授权会话时也要刷新，点击后应直达对应会话且不发送任何决定。
+let waiting = try JSONDecoder().decode(CodexActivitySnapshot.self, from: Data("""
+{"status":"available","approvalThreadId":"\(codexThreadID)"}
+""".utf8))
+expect(state.activity.approvalThreadId == nil, "旧快照不能产生授权标志")
+expect(waiting.approvalThreadId == codexThreadID, "等待授权的会话应原样保留")
+let pendingState = SurfaceState(activity: waiting)
+expect(!pendingState.hasSamePayload(as: SurfaceState(activity: CodexActivitySnapshot(status: .available))), "授权状态变化应刷新外壳")
+let approvalWorkspace = FakeWorkspace()
+QuickLauncher(workspace: approvalWorkspace).openCodexTask(threadID: codexThreadID)
+expect(approvalWorkspace.URLs == [CodexTaskLink.url(threadID: codexThreadID)!] && approvalWorkspace.applicationBundleIdentifiers.isEmpty, "授权入口应直达请求会话")
+
 // 新安装的默认目录只应包含 Codex，并通过稳定 Bundle ID 打开本机应用。
 let workspace = FakeWorkspace()
 let launcher = QuickLauncher(workspace: workspace)

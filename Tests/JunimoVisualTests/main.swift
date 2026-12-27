@@ -480,6 +480,7 @@ final class UsageVisualBackend: ShellBackendClient {
 
     let codexPercent: Int?
     let codexWindowMinutes: Int
+    var approvalThreadId: String?
 
     init(codexOpen: Bool, grokOpen: Bool, appOpen: Bool, working: Bool, codexPercent: Int? = 100, codexWindowMinutes: Int = 10080) {
         self.codexPercent = codexPercent
@@ -497,10 +498,42 @@ final class UsageVisualBackend: ShellBackendClient {
             codex: CodexUsageSnapshot(status: codexPercent == nil ? .unavailable : .available,
                 primary: codexPercent.map { CodexUsageWindow(remainingPercent: $0, windowDurationMinutes: codexWindowMinutes) }, isAppRunning: codexOpen),
             grok: CodexUsageSnapshot(status: .available, primary: CodexUsageWindow(remainingPercent: 100, windowDurationMinutes: 10080), isAppRunning: grokOpen),
-            activity: CodexActivitySnapshot(status: .available, isWorking: working, completionEvent: CodexCompletionEvent(
+            activity: CodexActivitySnapshot(status: .available, isWorking: working, approvalThreadId: approvalThreadId, completionEvent: CodexCompletionEvent(
                 id: "visual-long-task", threadId: "visual-thread",
                 title: "一个很长的任务标题应当让出空间，确保两个来源的剩余百分比始终完整显示而不被截断",
                 completedAt: 1)))
+    }
+}
+
+// 等待授权时即使额度不可用也要在折叠和展开状态画出黄色标志，普通工作和仅有完成记录时都不能出现。
+@MainActor
+func testApprovalIndicator() async {
+    for (working, waiting) in [(true, true), (true, false), (false, false)] {
+        let backend = UsageVisualBackend(codexOpen: true, grokOpen: false, appOpen: false, working: working, codexPercent: nil)
+        if waiting { backend.approvalThreadId = "019d1f61-0dd7-7dd1-b6f4-0d64c4c162a1" }
+        let state = ShellState(backend: backend)
+        state.start()
+        defer { state.stop() }
+        for _ in 0..<100 {
+            if state.surfaceState.revision == 1 { break }
+            try? await Task.sleep(nanoseconds: 10_000_000)
+        }
+        for expanded in [false, true] {
+            if expanded { state.expand() }
+            let lane = JunimoPanelLayout.collapsedCapsuleLaneWidth(showsCodex: true, showsGrok: false, showsAntigravity: false)
+            let size = expanded
+                ? CGSize(width: JunimoPanelLayout.expandedWidth, height: JunimoPanelLayout.expandedHeight)
+                : CGSize(width: lane + 2 * JunimoPanelLayout.collapsedNotchClearance, height: 33)
+            let bitmap = render(JunimoSurfaceView(state: state).frame(width: size.width, height: size.height), size: size)
+            var amber = 0
+            for x in 0..<(expanded ? bitmap.pixelsWide / 2 : bitmap.pixelsWide) {
+                for y in 0..<bitmap.pixelsHigh {
+                    if let color = bitmap.colorAt(x: x, y: y)?.usingColorSpace(.deviceRGB),
+                       color.redComponent > 0.9, color.greenComponent > 0.68, color.blueComponent < 0.36 { amber += 1 }
+                }
+            }
+            guard (amber > 30) == waiting else { fail("授权标志不符 expanded=\(expanded) waiting=\(waiting) amber=\(amber)") }
+        }
     }
 }
 
@@ -648,6 +681,7 @@ Task { @MainActor in
     testCompanionRendersVisibleAccentContent()
     testCompanionKeepsReadableTypography()
     await testCollapsedControlsKeepNotchTriggerClear()
+    await testApprovalIndicator()
     print("Junimo companion visual regression tests passed")
     exit(0)
 }

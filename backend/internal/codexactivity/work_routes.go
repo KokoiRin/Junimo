@@ -16,11 +16,12 @@ import (
 // Work 的本地执行会话不进入 Codex 的 thread_turns 表。桌面端为它准备和撤销
 // 本机路由时会写一对日志；这只能用于显示活动，不能当作成功完成事件。
 type workRoutes struct {
-	home    string
-	mu      sync.Mutex
-	owner   string
-	offsets map[string]int64
-	routes  map[string]workRouteState
+	home          string
+	mu            sync.Mutex
+	owner         string
+	offsets       map[string]int64
+	routes        map[string]workRouteState
+	approvalReply time.Time
 }
 
 type workRouteState struct {
@@ -53,6 +54,7 @@ func (w *workRoutes) working(now time.Time) bool {
 	}
 	if owner != w.owner {
 		w.owner = owner
+		w.approvalReply = time.Time{}
 		w.offsets = make(map[string]int64)
 		w.routes = make(map[string]workRouteState)
 	}
@@ -129,13 +131,14 @@ func (w *workRoutes) readLog(path string, first time.Time) {
 }
 
 func (w *workRoutes) observe(line []byte, first time.Time) {
+	const answer = "[host-app-server-manager] Sending server response "
 	const registry = "[browser-session-registry] IAB_LIFECYCLE "
 	const handler = "[electron-message-handler] "
 	const completed = handler + "[desktop-notifications] received turn-complete "
 	const owner = handler + "IAB_LIFECYCLE received browser sidebar owner sync "
 	const refresh = handler + "chatgpt_conversation_refetch_completed "
 	ts, message, found := strings.Cut(strings.TrimSpace(string(line)), " info ")
-	if !found || (!strings.HasPrefix(message, registry) && !strings.HasPrefix(message, handler)) {
+	if !found || (!strings.HasPrefix(message, registry) && !strings.HasPrefix(message, handler) && !strings.HasPrefix(message, answer)) {
 		return
 	}
 	stamp, err := time.Parse(time.RFC3339Nano, ts)
@@ -143,6 +146,16 @@ func (w *workRoutes) observe(line []byte, first time.Time) {
 		return
 	}
 	switch {
+	case strings.HasPrefix(message, answer):
+		// 只解析答复前的元数据，不解析或保留授权选择和工具输入。
+		fields, _, ok := strings.Cut(message, " response=")
+		if ok && stamp.After(w.approvalReply) && logField(fields, "id") != "" {
+			switch logField(fields, "method") {
+			case "item/commandExecution/requestApproval", "item/fileChange/requestApproval", "item/permissions/requestApproval":
+				w.approvalReply = stamp
+			}
+		}
+		return
 	case strings.HasPrefix(message, completed):
 		thread := logField(message, "conversationId")
 		w.finish(stamp, func(r workRouteState) bool { return thread != "" && thread == r.threadID })

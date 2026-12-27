@@ -48,6 +48,30 @@ func TestHookBridgeForwardsOnlyLifecycleFields(t *testing.T) {
 	}
 }
 
+// 授权请求含命令和路径时只转交三个身份字段，而且不向 Codex 返回授权决定。
+func TestPermissionHookDoesNotForwardCommand(t *testing.T) {
+	const thread = "019d1f61-0dd7-7dd1-b6f4-0d64c4c162a1"
+	got := make(chan map[string]any, 1)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var data map[string]any
+		if err := json.NewDecoder(r.Body).Decode(&data); err != nil {
+			t.Error(err)
+		}
+		got <- data
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer server.Close()
+	forwardCodexHook(strings.NewReader(`{"hook_event_name":"PermissionRequest","session_id":"`+thread+`","turn_id":"t1","tool_input":{"command":"private"},"cwd":"private"}`), server.URL+hookPath)
+	select {
+	case data := <-got:
+		if len(data) != 3 || data["hook_event_name"] != "PermissionRequest" || data["session_id"] != thread || data["turn_id"] != "t1" {
+			t.Fatal(data)
+		}
+	default:
+		t.Fatal("没有收到授权请求")
+	}
+}
+
 // 网页发起的提交、无效轮次和不认识的事件都不应更改工作状态。
 func TestHookEndpointRejectsInvalidSignals(t *testing.T) {
 	m := codexactivity.NewMonitor(idleHookSource{})
