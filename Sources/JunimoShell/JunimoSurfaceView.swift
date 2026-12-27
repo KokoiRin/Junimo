@@ -1,5 +1,7 @@
+import AppKit
 import JunimoCore
 import OSLog
+import QuartzCore
 import SwiftUI
 
 // JunimoSurfaceView 在折叠用量圆环与展开 companion 面板之间切换。
@@ -349,7 +351,7 @@ struct JunimoSurfaceView: View {
 private let ringDiameter: CGFloat = 16
 private let ringStroke: CGFloat = 2.5
 
-struct UsageRingPalette {
+struct UsageRingPalette: Equatable {
     let idle: Color
     let workingHead: Color
 
@@ -372,26 +374,69 @@ private struct WorkingQuotaArc: View {
     let palette: UsageRingPalette
     var onAppearance: ((Bool) -> Void)?
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @State private var start = Date()
 
     var body: some View {
         Group {
             if reduceMotion {
                 RotatingQuotaStroke(fraction: fraction, palette: palette, degrees: -90)
             } else {
-                // 16 点圆环每 2.4 秒一圈，24 帧时弧头每帧移动不到一个逻辑点。
-                TimelineView(.periodic(from: start, by: 1.0 / 24)) { frame in
-                    let elapsed = frame.date.timeIntervalSince(start)
-                    let phase = elapsed.truncatingRemainder(dividingBy: 2.4) / 2.4
-                    RotatingQuotaStroke(fraction: fraction, palette: palette, degrees: -90 + 360 * phase)
-                }
+                SpinningQuotaArc(fraction: fraction, palette: palette)
+                    .frame(width: ringDiameter, height: ringDiameter)
+                    .allowsHitTesting(false)
             }
         }
         .onAppear { onAppearance?(reduceMotion) }
     }
 }
 
-// 在固定画布中沿圆周移动起点，避免旋转已栅格化的小圆环时反复采样边缘。
+// 仅在额度或颜色变化时生成新图。把旋转交给合成器，保留当前动画相位。
+private struct SpinningQuotaArc: NSViewRepresentable, Equatable {
+    let fraction: CGFloat
+    let palette: UsageRingPalette
+
+    final class ArcView: NSView {
+        let arc = CALayer()
+        var rendered: SpinningQuotaArc?
+
+        override func hitTest(_ point: NSPoint) -> NSView? { nil }
+    }
+
+    func makeNSView(context: Context) -> ArcView {
+        let view = ArcView(frame: CGRect(x: 0, y: 0, width: ringDiameter, height: ringDiameter))
+        view.wantsLayer = true
+        view.setAccessibilityElement(false)
+        // AppKit 的宿主图层以左下角为锚点，单独的子图层才能绕圆心旋转。
+        view.arc.frame = view.bounds
+        // 4 倍预绘制配合线性采样，保留小尺寸圆弧的清晰边缘。
+        view.arc.contentsScale = 4
+        view.arc.minificationFilter = .linear
+        view.layer?.addSublayer(view.arc)
+        let rotation = CABasicAnimation(keyPath: "transform.rotation.z")
+        rotation.fromValue = 0.0
+        rotation.toValue = -2 * Double.pi
+        rotation.duration = 2.4
+        rotation.repeatCount = .infinity
+        rotation.timingFunction = CAMediaTimingFunction(name: .linear)
+        view.arc.add(rotation, forKey: "quotaRotation")
+        return view
+    }
+
+    func updateNSView(_ view: ArcView, context: Context) {
+        guard view.rendered != self else { return }
+        let stroke = RotatingQuotaStroke(fraction: fraction, palette: palette, degrees: -90)
+            .frame(width: ringDiameter, height: ringDiameter)
+        let renderer = ImageRenderer(content: stroke)
+        renderer.scale = view.arc.contentsScale
+        guard let image = renderer.cgImage else { return }
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        view.arc.contents = image
+        CATransaction.commit()
+        view.rendered = self
+    }
+}
+
+// 旋转和减少动态效果时使用同一份弧线、渐变及工作点绘制逻辑。
 struct RotatingQuotaStroke: View {
     let fraction: CGFloat
     let palette: UsageRingPalette

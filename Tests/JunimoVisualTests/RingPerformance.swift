@@ -3,6 +3,35 @@ import Darwin
 import JunimoCore
 import SwiftUI
 
+// 折叠面板工作时弧线应顺时针绕自身圆心转动，切回静止后不应留下持续运转的图层。
+@MainActor
+private func checkRingMotion(in panel: NSPanel, working: Bool) async throws {
+    func findArc(_ layer: CALayer) -> CALayer? {
+        if layer.animation(forKey: "quotaRotation") != nil { return layer }
+        for child in layer.sublayers ?? [] {
+            if let arc = findArc(child) { return arc }
+        }
+        return nil
+    }
+    guard let root = panel.contentView?.layer else { fail("未找到折叠面板图层") }
+    let arc = findArc(root)
+    if !working {
+        guard arc == nil else { fail("静止圆环仍在旋转") }
+        return
+    }
+    guard let arc, arc.contents != nil, let first = arc.presentation()?.transform else {
+        fail("未找到可见的工作弧")
+    }
+    try await Task.sleep(for: .milliseconds(200))
+    guard let frame = arc.presentation(), let parent = frame.superlayer else { fail("工作弧已消失") }
+    let center = frame.convert(CGPoint(x: frame.bounds.midX, y: frame.bounds.midY), to: parent)
+    let current = frame.transform
+    guard abs(center.x - parent.bounds.midX) < 0.1, abs(center.y - parent.bounds.midY) < 0.1,
+          first.m11 * current.m12 - first.m12 * current.m11 < -0.1 else {
+        fail("工作弧没有顺时针绕圆心转动")
+    }
+}
+
 // 固定为同一枚半满的 Codex 绿环，交替采样静止与工作状态，比较真实折叠视图的进程 CPU。
 @MainActor
 func measureRingPerformance() async throws {
@@ -37,7 +66,9 @@ func measureRingPerformance() async throws {
             .frame(width: 230, height: 33)
         panel.contentView = NSHostingView(rootView: view)
         panel.orderFrontRegardless()
-        try await Task.sleep(for: .seconds(1))
+        try await Task.sleep(for: .milliseconds(800))
+        try await checkRingMotion(in: panel, working: working)
+        if !working { try await Task.sleep(for: .milliseconds(200)) }
         guard panel.occlusionState.contains(.visible), !state.isExpanded else {
             fail("无法采样折叠态圆环，窗口可见 \(panel.occlusionState.contains(.visible))，面板展开 \(state.isExpanded)")
         }

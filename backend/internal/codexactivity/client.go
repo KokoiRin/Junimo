@@ -4,6 +4,7 @@ import (
 	"context"
 	"os"
 	"sync"
+	"time"
 
 	"junimo/backend/internal/codexappserver"
 )
@@ -12,12 +13,15 @@ const recentThreadLimit = 12
 
 // Client 通过一个长生命周期 Codex app-server 读取最近会话的持久化 turn 状态。
 type Client struct {
-	mu           sync.Mutex
-	session      *codexappserver.Session
-	cache        map[string]Thread
-	desktopWork  *workRoutes
-	workingMu    sync.Mutex
-	workingCache workingCache
+	mu              sync.Mutex
+	session         *codexappserver.Session
+	cache           map[string]Thread
+	nextRepair      time.Time
+	retryIndexAfter time.Time
+	lastWriters     map[string][]Turn
+	desktopWork     *workRoutes
+	workingMu       sync.Mutex
+	workingCache    workingCache
 }
 
 // NewClient 创建延迟启动的活动读取客户端。
@@ -34,23 +38,26 @@ func NewClient(session *codexappserver.Session) *Client {
 func (client *Client) Scan(ctx context.Context, fresh map[string]bool) ([]Thread, error) {
 	client.mu.Lock()
 	defer client.mu.Unlock()
-	var listed struct {
-		Data []threadPayload `json:"data"`
-	}
-	if err := client.session.Call(ctx, "thread/list", map[string]any{
-		"limit":         recentThreadLimit,
-		"sortKey":       "updated_at",
-		"sortDirection": "desc",
-	}, &listed); err != nil {
-		return nil, err
-	}
-
 	client.workingMu.Lock()
 	localTurns := client.workingCache.turns // 每次采样替换整张只读表。
 	client.workingMu.Unlock()
-	threads := make([]Thread, 0, len(listed.Data))
-	current := make(map[string]struct{}, len(listed.Data))
-	for _, summary := range listed.Data {
+	// 即使漏收 Stop，活跃轮次结束或写入进程退出也应立即校准，不能等到下一分钟。
+	repair := len(fresh) > 0
+	for id, before := range client.lastWriters {
+		after := localTurns[id]
+		if len(before) > 0 && before[0].Status == TurnStatusInProgress &&
+			(len(after) == 0 || after[0].Status != TurnStatusInProgress || after[0].ID != before[0].ID) {
+			repair = true
+			break
+		}
+	}
+	listed, err := client.listThreads(ctx, repair)
+	if err != nil {
+		return nil, err
+	}
+	threads := make([]Thread, 0, len(listed))
+	current := make(map[string]struct{}, len(listed))
+	for _, summary := range listed {
 		current[summary.ID] = struct{}{}
 		if turns := localTurns[summary.ID]; len(turns) > 0 {
 			thread := summary.project()
@@ -93,7 +100,40 @@ func (client *Client) Scan(ctx context.Context, fresh map[string]bool) ([]Thread
 			delete(client.cache, id)
 		}
 	}
+	client.lastWriters = localTurns
 	return threads, nil
+}
+
+// 平时只读索引。启动、收到 Stop 和每分钟的校准仍允许 Codex 从会话文件修复索引。
+// 调用方持有 client.mu，列表查询策略不影响后续的活跃写入者检查和轮次确认。
+func (client *Client) listThreads(ctx context.Context, repair bool) ([]threadPayload, error) {
+	params := map[string]any{"limit": recentThreadLimit, "sortKey": "updated_at", "sortDirection": "desc"}
+	var listed struct {
+		Data []threadPayload `json:"data"`
+	}
+	now := time.Now()
+	indexed := !repair && !now.Before(client.retryIndexAfter) && now.Before(client.nextRepair)
+	if indexed {
+		params["useStateDbOnly"] = true
+		err := client.session.Call(ctx, "thread/list", params, &listed)
+		if err == nil && len(listed.Data) > 0 {
+			return listed.Data, nil
+		}
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		// 兼容拒绝新参数的旧版本；索引暂时为空时也用普通查询复核。
+		delete(params, "useStateDbOnly")
+		listed.Data = nil
+		if err != nil {
+			client.retryIndexAfter = now.Add(5 * time.Minute)
+		}
+	}
+	if err := client.session.Call(ctx, "thread/list", params, &listed); err != nil {
+		return nil, err
+	}
+	client.nextRepair = time.Now().Add(time.Minute)
+	return listed.Data, nil
 }
 
 func (client *Client) readTurns(ctx context.Context, summary threadPayload) (Thread, error) {

@@ -114,24 +114,47 @@ func (monitor *Monitor) SetIdle() {
 	clear(monitor.stops)
 	monitor.hooksSeen = false
 	monitor.recheckWorkingUntil = time.Time{}
+	notify := monitor.setWorkingLocked(false)
 	monitor.mu.Unlock()
-	monitor.setWorking(false)
+	if notify != nil {
+		notify()
+	}
 }
 
-func (monitor *Monitor) setWorking(working bool) {
+// 确认哪些会话必须读取本轮记录，再让已到期的开始信号停止点亮绿环。
+// 这样在两次采样之间结束的短任务即使缺少 Stop，也有一次按会话核对的机会。
+func (monitor *Monitor) prepareScan(working bool, now time.Time) map[string]bool {
 	monitor.mu.Lock()
-	monitor.pruneHooks(monitor.now())
+	monitor.pruneHooks(now)
 	if !working {
 		monitor.recheckWorkingUntil = time.Time{}
 	}
-	working = working || len(monitor.starts) > 0
-	changed := monitor.snapshot.IsWorking != working
-	monitor.snapshot.IsWorking = working
-	onChange := monitor.onChange
-	monitor.mu.Unlock()
-	if changed && onChange != nil {
-		onChange()
+	fresh := make(map[string]bool, len(monitor.starts)+len(monitor.stops)+len(monitor.pending))
+	for _, turn := range monitor.starts {
+		fresh[turn.thread] = true
+		working = working || now.Before(turn.until)
 	}
+	for _, turn := range monitor.stops {
+		fresh[turn.thread] = true
+	}
+	for _, event := range monitor.pending {
+		fresh[event.ThreadID] = true
+	}
+	notify := monitor.setWorkingLocked(working)
+	monitor.mu.Unlock()
+	if notify != nil {
+		notify()
+	}
+	return fresh
+}
+
+// 调用方释放锁后再执行回调，以便回调读取快照。
+func (monitor *Monitor) setWorkingLocked(working bool) func() {
+	if monitor.snapshot.IsWorking == working {
+		return nil
+	}
+	monitor.snapshot.IsWorking = working
+	return monitor.onChange
 }
 
 // Snapshot 返回当前活动事实的防御性副本。
@@ -153,14 +176,8 @@ func (monitor *Monitor) Refresh(ctx context.Context) {
 	if errors.Is(ctx.Err(), context.Canceled) {
 		return
 	}
-	monitor.setWorking(working)
-	scanStartedAt := monitor.now().Unix()
-	monitor.mu.RLock()
-	fresh := make(map[string]bool, len(monitor.stops))
-	for _, turn := range monitor.stops {
-		fresh[turn.thread] = true
-	}
-	monitor.mu.RUnlock()
+	started := monitor.now()
+	fresh := monitor.prepareScan(working, started)
 	threads, err := monitor.scanner.Scan(ctx, fresh)
 	if errors.Is(ctx.Err(), context.Canceled) {
 		return
@@ -181,11 +198,17 @@ func (monitor *Monitor) Refresh(ctx context.Context) {
 		return
 	}
 
+	// 只有成功完成补查才清除到期的开始信号，查询失败时下一轮仍要按会话重试。
+	for id, turn := range monitor.starts {
+		if !started.Before(turn.until) {
+			delete(monitor.starts, id)
+		}
+	}
 	minCompletedAt := now - int64(completionFreshnessWindow/time.Second)
 	if !monitor.initialized {
 		monitor.rememberCompletions(threads, minCompletedAt)
 		monitor.initialized = true
-		monitor.completionBaseline = scanStartedAt
+		monitor.completionBaseline = started.Unix()
 		// 启动基线保持静默，但本进程已经收过 Stop 的轮次仍须交付。
 		for id := range monitor.stops {
 			delete(monitor.seen, id)

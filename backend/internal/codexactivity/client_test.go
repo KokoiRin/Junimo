@@ -8,6 +8,7 @@ import (
 	"strings"
 	"syscall"
 	"testing"
+	"time"
 
 	"junimo/backend/internal/codexappserver"
 )
@@ -161,5 +162,141 @@ done
 	s := m.Snapshot()
 	if s.IsWorking || s.CompletionEvent == nil || s.CompletionEvent.ID != "this-turn" || s.CompletionEvent.Title != "当前对话" {
 		t.Fatalf("完成后快照异常: %#v", s)
+	}
+}
+
+// 首次读取和定期校准要允许修复历史，平时从索引发现新会话，收到 Stop 时即使索引落后也能确认完成。
+func TestIndexedListingAndRepair(t *testing.T) {
+	client := listingClient(t, "ready")
+	check := func(fresh map[string]bool, want string) {
+		t.Helper()
+		got, err := client.Scan(t.Context(), fresh)
+		if err != nil || len(got) != 1 || got[0].ID != want || len(got[0].Turns) != 1 || got[0].Turns[0].Status != TurnStatusCompleted {
+			t.Fatalf("期望从 %s 读取已完成的轮次，实际为 %v, %v", want, got, err)
+		}
+	}
+	check(nil, "repaired")
+	check(nil, "indexed")
+	check(map[string]bool{"repaired": true}, "repaired")
+	client.nextRepair = time.Time{}
+	check(nil, "repaired")
+}
+
+// 写入进程退出且漏掉 Stop 时，即使索引暂时缺少该会话，也要在本轮找回已经落盘的完成记录。
+func TestWriterExitRepairsStaleIndex(t *testing.T) {
+	client := listingClient(t, "ready")
+	client.workingCache.turns = map[string][]Turn{"repaired": {{ID: "turn", Status: TurnStatusInProgress}}}
+	now := int64(19)
+	m := testMonitorAt(snapshotScanner{client}, &now)
+	m.Refresh(t.Context())
+	client.workingCache.turns = nil
+	now++
+	m.Refresh(t.Context())
+	if event := m.Snapshot().CompletionEvent; event == nil || event.ThreadID != "repaired" || event.ID != "turn" {
+		t.Fatalf("未找回写入者退出后的完成记录 %v", event)
+	}
+}
+
+type snapshotScanner struct{ *Client }
+
+func (s snapshotScanner) IsWorking(context.Context) bool {
+	for _, turns := range s.workingCache.turns {
+		if len(turns) > 0 && turns[0].Status == TurnStatusInProgress {
+			return true
+		}
+	}
+	return false
+}
+
+// 索引尚未建立或旧版 Codex 拒绝索引参数时，这一轮仍应从普通查询找到会话。
+func TestIndexedListingFallback(t *testing.T) {
+	for _, mode := range []string{"empty", "rejected"} {
+		t.Run(mode, func(t *testing.T) {
+			client := listingClient(t, mode)
+			client.nextRepair = time.Now().Add(time.Minute)
+			got, err := client.Scan(t.Context(), nil)
+			if err != nil || len(got) != 1 || got[0].ID != "repaired" {
+				t.Fatalf("无法回退到普通列表 %v, %v", got, err)
+			}
+		})
+	}
+}
+
+func listingClient(t *testing.T, mode string) *Client {
+	t.Helper()
+	exe := filepath.Join(t.TempDir(), "codex")
+	script := `#!/bin/sh
+while IFS= read -r line; do
+ id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+ case "$line" in
+ *'"method":"initialize"'*) reply='"result":{}' ;;
+ *'"method":"thread/list"'*'"useStateDbOnly":true'*)
+   case "$INDEX_MODE" in
+   ready) reply='"result":{"data":[{"id":"indexed"}]}' ;;
+   empty) reply='"result":{"data":[]}' ;;
+   rejected) reply='"error":{"message":"unknown field useStateDbOnly"}' ;;
+   esac ;;
+ *'"method":"thread/list"'*) reply='"result":{"data":[{"id":"repaired"}]}' ;;
+ *'"method":"thread/turns/list"'*'"threadId":"indexed"'*) reply='"result":{"data":[{"id":"older","status":"completed","completedAt":1}]}' ;;
+ *'"method":"thread/turns/list"'*) reply='"result":{"data":[{"id":"turn","status":"completed","completedAt":20}]}' ;;
+ *) continue ;;
+ esac
+ printf '{"id":%s,%s}\n' "$id" "$reply"
+done
+`
+	t.Setenv("INDEX_MODE", mode)
+	if err := os.WriteFile(exe, []byte(script), 0700); err != nil {
+		t.Fatal(err)
+	}
+	session := codexappserver.NewSession(exe)
+	t.Cleanup(session.Close)
+	return NewClient(session)
+}
+
+// 短任务在两次检查之间完成，只有开始回调且索引仍缺少该会话时，第一次补查就应找回成功记录，后续不重复提醒。
+func TestShortTurnMissingStopAndStaleIndex(t *testing.T) {
+	client := listingClient(t, "ready")
+	client.workingCache.turns = map[string][]Turn{"repaired": {{ID: "previous", Status: TurnStatusCompleted, CompletedAt: 1}}}
+	now := int64(18)
+	m := testMonitorAt(snapshotScanner{client}, &now)
+	m.Refresh(t.Context())
+	client.workingCache.turns = nil
+	m.ObserveHook(Hook{"UserPromptSubmit", "repaired", "turn"})
+	now += int64(reconcileInterval / time.Second)
+	m.Refresh(t.Context())
+	s := m.Snapshot()
+	if s.IsWorking || s.CompletionEvent == nil || s.CompletionEvent.ThreadID != "repaired" || s.CompletionEvent.ID != "turn" {
+		t.Fatalf("应找回短任务完成记录并熄灭绿环，实际为 %v", s)
+	}
+	changes := 0
+	m.SetOnChange(func() { changes++ })
+	now++
+	m.Refresh(t.Context())
+	if changes != 0 {
+		t.Fatal("补查不应重复提醒")
+	}
+}
+
+// 同一批完成的两个会话中，第二个在下一轮已从索引消失时，仍须按会话核对后交付第二条提醒。
+func TestPendingCompletionSurvivesIndexLag(t *testing.T) {
+	client := listingClient(t, "ready")
+	now := int64(19)
+	m := testMonitorAt(snapshotScanner{client}, &now)
+	client.workingCache.turns = map[string][]Turn{"repaired": {{ID: "old", Status: TurnStatusCompleted, CompletedAt: 1}}}
+	m.Refresh(t.Context())
+	client.workingCache.turns = map[string][]Turn{
+		"repaired": {{ID: "a", Status: TurnStatusCompleted, CompletedAt: 20}},
+		"outside":  {{ID: "b", Status: TurnStatusCompleted, CompletedAt: 20}},
+	}
+	now++
+	m.ObserveHook(Hook{"Stop", "repaired", "a"})
+	m.ObserveHook(Hook{"Stop", "outside", "b"})
+	m.Refresh(t.Context())
+	if event := m.Snapshot().CompletionEvent; event == nil || event.ID != "a" {
+		t.Fatalf("第一条提醒异常 %v", event)
+	}
+	m.Refresh(t.Context())
+	if event := m.Snapshot().CompletionEvent; event == nil || event.ID != "b" {
+		t.Fatalf("第二条提醒丢失 %v", event)
 	}
 }

@@ -81,3 +81,22 @@ func TestHooksAtStartupAndSupersededTurn(t *testing.T) {
 		t.Fatal("已继续的旧轮次被当作新完成")
 	}
 }
+
+// 两条提醒同时排队后，第二个会话已收到下一轮开始信号，即使历史尚未更新，也不应再弹出上一轮的提醒。
+func TestNewPromptSupersedesQueuedCompletionBeforeHistoryUpdates(t *testing.T) {
+	now := int64(100)
+	source := &fakeScanner{}
+	m := testMonitorAt(source, &now)
+	m.Refresh(t.Context())
+	now++
+	source.set([]Thread{
+		completedThread("first", "a", "第一条", now),
+		completedThread("second", "b", "等待中", now),
+	}, nil)
+	m.Refresh(t.Context())
+	m.ObserveHook(Hook{"UserPromptSubmit", "second", "next"})
+	m.Refresh(t.Context())
+	if event := m.Snapshot().CompletionEvent; event == nil || event.ID != "a" {
+		t.Fatalf("不应发布已开始新一轮的旧提醒 %v", event)
+	}
+}

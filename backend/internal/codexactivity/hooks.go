@@ -2,6 +2,7 @@ package codexactivity
 
 import (
 	"regexp"
+	"slices"
 	"time"
 )
 
@@ -45,6 +46,8 @@ func (m *Monitor) ObserveHook(h Hook) {
 				}
 			}
 			m.starts[h.Turn] = hookTurn{h.Thread, now.Add(reconcileInterval)}
+			// 新一轮可能先于历史更新到达，排队中的旧提醒此时就已失效。
+			m.pending = slices.DeleteFunc(m.pending, m.superseded)
 			m.snapshot.IsWorking = true
 		}
 	case "Stop":
@@ -82,7 +85,8 @@ const reconcileInterval = 8 * time.Second // 在 15 秒通知有效期内仍能�
 
 func (m *Monitor) pruneHooks(now time.Time) {
 	for id, turn := range m.starts {
-		if !now.Before(turn.until) {
+		// 绿环保留期结束后，仍给下一轮扫描留出一次核对机会。长时间暂停则直接清理。
+		if !now.Before(turn.until.Add(completionFreshnessWindow)) {
 			delete(m.starts, id)
 		}
 	}
