@@ -476,7 +476,8 @@ final class UsageVisualBackend: ShellBackendClient {
     let codexOpen: Bool
     let grokOpen: Bool
     let appOpen: Bool
-    let working: Bool
+    var working: Bool
+    var revision: UInt64 = 1
 
     let codexPercent: Int?
     let codexWindowMinutes: Int
@@ -493,7 +494,7 @@ final class UsageVisualBackend: ShellBackendClient {
     func start() async throws {}
     func stop() {}
     func loadState() async throws -> SurfaceState {
-        SurfaceState(revision: 1,
+        SurfaceState(revision: revision,
             antigravity: AntigravitySnapshot(isAppRunning: appOpen, isWorking: working, weeklyQuota: CodexUsageSnapshot(status: .available, primary: CodexUsageWindow(remainingPercent: 92, windowDurationMinutes: 10080))),
             codex: CodexUsageSnapshot(status: codexPercent == nil ? .unavailable : .available,
                 primary: codexPercent.map { CodexUsageWindow(remainingPercent: $0, windowDurationMinutes: codexWindowMinutes) }, isAppRunning: codexOpen),
@@ -649,6 +650,10 @@ Task { @MainActor in
         do { try await measureRingPerformance(); exit(0) }
         catch { fail("圆环性能采样失败，\(error)") }
     }
+    if CommandLine.arguments.dropFirst() == ["--ring-transition"] {
+        do { try await testRingTransitions(); exit(0) }
+        catch { fail("圆环启停检查失败，\(error)") }
+    }
     testOnlyLeadingCapIsHighlighted()
     testAppBarCapsuleHitTesting()
     await testUsageRingsRender(codexOpen: false, grokOpen: false, appOpen: false, working: false)
@@ -685,7 +690,7 @@ Task { @MainActor in
     print("Junimo companion visual regression tests passed")
     exit(0)
 }
-if CommandLine.arguments.dropFirst() == ["--perf-rings"] {
+if ["--perf-rings", "--ring-transition"].contains(CommandLine.arguments.last ?? "") {
     NSApplication.shared.run()
 } else {
     RunLoop.main.run()

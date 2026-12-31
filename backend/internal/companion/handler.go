@@ -115,6 +115,7 @@ func newSurfaceHandlerWithLifecycle(
 		writeJSON(writer, current.snapshot())
 	})
 	return http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		writer.Header().Set("Cache-Control", "no-store")
 		if instanceID != "" {
 			writer.Header().Set("X-Junimo-Instance-ID", instanceID)
 		}

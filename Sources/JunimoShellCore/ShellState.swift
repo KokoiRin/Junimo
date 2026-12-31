@@ -18,7 +18,7 @@ public final class ShellState: ObservableObject {
     private var latestRevision: UInt64?
 
     public init(
-        backend: ShellBackendClient = GoBackendClient(),
+        backend: ShellBackendClient = LocalBackendClient(),
         defaults: UserDefaults = .standard,
         pollIntervalNanoseconds: UInt64 = 1_000_000_000,
         retryDelayNanoseconds: UInt64 = 2_000_000_000
@@ -91,6 +91,7 @@ public final class ShellState: ObservableObject {
                     retryDelay = retryDelayNanoseconds
                 } catch {
                     guard !Task.isCancelled else { return }
+                    RingLog.record("connect_failed")
                     clearTransientWorkingState()
                     try? await Task.sleep(nanoseconds: retryDelay)
                     retryDelay = min(retryDelay * 2, maxRetryDelay)
@@ -111,6 +112,7 @@ public final class ShellState: ObservableObject {
             } catch {
                 guard !Task.isCancelled else { return }
                 needsSnapshot = true
+                RingLog.record("read_failed", ["restart": shouldRestartBackend(after: error)])
                 clearTransientWorkingState()
                 if shouldRestartBackend(after: error) {
                     backend.stop()
@@ -139,9 +141,10 @@ public final class ShellState: ObservableObject {
         return backendError == .backendExited || backendError == .instanceMismatch
     }
 
-    // accept 只接受严格更新的 Go 快照，且在业务载荷未变时不重复发布，避免每秒触发无效 SwiftUI 重绘。
+    // accept 只接受严格更新的后端快照，且在业务载荷未变时不重复发布，避免每秒触发无效 SwiftUI 重绘。
     private func accept(_ snapshot: SurfaceState) {
         if let latestRevision, snapshot.revision <= latestRevision {
+            RingLog.record("rejected", ["revision": snapshot.revision, "latest": latestRevision])
             return
         }
         let isFirstForSession = (latestRevision == nil)
@@ -149,6 +152,7 @@ public final class ShellState: ObservableObject {
         if !isFirstForSession && surfaceState.hasSamePayload(as: snapshot) {
             return
         }
+        RingLog.applied(snapshot)
         surfaceState = snapshot
     }
 }

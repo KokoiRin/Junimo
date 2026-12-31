@@ -135,6 +135,11 @@ func TestLongPollingForStateAndShortcuts(t *testing.T) {
 		t.Fatalf("unchanged status=%d body=%q", unchanged.Code, unchanged.Body.String())
 	}
 
+	// 新状态和无变化响应都不能缓存，否则长轮询可能重放旧实例的工作状态。
+	if initial.Header().Get("Cache-Control") != "no-store" || unchanged.Header().Get("Cache-Control") != "no-store" {
+		t.Fatal("state and unchanged responses must not be cached")
+	}
+
 	// 状态变更时等待中的 /state 长轮询应立即返回 200 与新版本号。
 	woke := make(chan *httptest.ResponseRecorder, 1)
 	go func() {

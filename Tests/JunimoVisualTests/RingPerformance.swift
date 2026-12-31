@@ -89,3 +89,63 @@ func measureRingPerformance() async throws {
     samples["refresh_hz"] = [Double(screen.maximumFramesPerSecond)]
     print(String(decoding: try JSONEncoder().encode(samples), as: UTF8.self))
 }
+
+// 同一面板连续两次从工作切到空闲，每次都应移除旋转动画，日志应能配对并给出持续时间。
+@MainActor
+func testRingTransitions() async throws {
+    NSApplication.shared.setActivationPolicy(.accessory)
+    let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: dir) }
+    RingLog.start(in: dir)
+    let panel = NSPanel(contentRect: NSRect(x: 8, y: 8, width: 230, height: 33),
+                        styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
+    panel.ignoresMouseEvents = true
+    panel.hidesOnDeactivate = false
+    let backend = UsageVisualBackend(codexOpen: true, grokOpen: false, appOpen: false, working: true, codexPercent: 77)
+    let state = ShellState(backend: backend, pollIntervalNanoseconds: 50_000_000)
+    let view = JunimoSurfaceView(state: state, launcher: QuickLauncher(workspace: VisualFakeWorkspace()))
+        .allowsHitTesting(false).frame(width: 230, height: 33)
+    panel.contentView = NSHostingView(rootView: view)
+    panel.orderFrontRegardless()
+    state.start()
+    defer { state.stop(); panel.orderOut(nil) }
+    let reduced = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+    for working in [true, false, true, false] {
+        backend.working = working
+        backend.revision += 1
+        try await Task.sleep(for: .milliseconds(550))
+        guard state.surfaceState.activity.isWorking == working, let root = panel.contentView?.layer else {
+            fail("未取得对应的圆环状态")
+        }
+        try await checkRingMotion(in: panel, working: working && !reduced)
+        RingMotion.audit(in: root, snapshot: state.surfaceState, expanded: false, reduced: reduced)
+    }
+    // 空闲后若仍有残留的 Codex 动画，巡检应记录异常并只移除绿环，保留其他助手的旋转。
+    let root = CALayer(), old = CALayer(), other = CALayer()
+    root.addSublayer(old)
+    root.addSublayer(other)
+    RingMotion.start(old, name: "codex.stale")
+    RingMotion.start(other, name: "antigravity.busy")
+    RingMotion.audit(in: root, snapshot: state.surfaceState, expanded: false, reduced: false)
+    guard RingMotion.spinning(in: root) == [other] else { fail("空闲清理误伤其他圆环或未清理绿环") }
+    RingMotion.stop(other, reason: "quit")
+    RingLog.stop()
+    let data = try Data(contentsOf: dir.appendingPathComponent("ring-shell.jsonl"))
+    let rows = try data.split(separator: 10).map { try JSONSerialization.jsonObject(with: Data($0)) as! [String: Any] }
+    let motion = rows.filter { ($0["event"] as? String)?.hasPrefix("spin_") == true }
+    guard rows.filter({ $0["event"] as? String == "mismatch" }).count == 1,
+          motion.count == (reduced ? 4 : 8),
+          motion.suffix(2).first?["reason"] as? String == "audit",
+          !String(decoding: data, as: UTF8.self).contains("visual-thread") else { fail("圆环诊断记录不符合预期") }
+    for i in stride(from: 0, to: motion.count - 4, by: 2) {
+        let start = motion[i], stop = motion[i + 1]
+        guard start["event"] as? String == "spin_start", stop["event"] as? String == "spin_stop",
+              start["layer"] as? String == stop["layer"] as? String, stop["removed"] as? Bool == true,
+              let duration = stop["duration_ms"] as? Int, duration > 0,
+              let begin = start["ms"] as? Int, let end = stop["ms"] as? Int, end > begin else {
+            fail("开转和停转未配对或缺少时间")
+        }
+        print("Codex ring start_ms=\(begin) stop_ms=\(end) duration_ms=\(duration)")
+    }
+    print("Junimo ring transition tests passed")
+}

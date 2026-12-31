@@ -421,6 +421,61 @@ private struct WorkingQuotaArc: View {
     }
 }
 
+// 在真实图层上核对动画，避免把 SwiftUI 的 onAppear 当成已经开转。
+@MainActor
+enum RingMotion {
+    static let key = "quotaRotation"
+
+    static func start(_ arc: CALayer, name: String) {
+        guard arc.animation(forKey: key) == nil else { return }
+        arc.name = name
+        let rotation = CABasicAnimation(keyPath: "transform.rotation.z")
+        rotation.fromValue = 0.0
+        rotation.toValue = -2 * Double.pi
+        rotation.duration = 2.4
+        rotation.repeatCount = .infinity
+        rotation.timingFunction = CAMediaTimingFunction(name: .linear)
+        rotation.setValue(ProcessInfo.processInfo.systemUptime, forKey: "startedAt")
+        arc.add(rotation, forKey: key)
+        if arc.animation(forKey: key) != nil {
+            RingLog.record("spin_start", ["layer": name])
+        }
+
+    }
+
+    static func stop(_ arc: CALayer, reason: String) {
+        guard let animation = arc.animation(forKey: key), let name = arc.name else { return }
+        let now = ProcessInfo.processInfo.systemUptime
+        let started = animation.value(forKey: "startedAt") as? Double ?? now
+        arc.removeAnimation(forKey: key)
+        RingLog.record("spin_stop", ["layer": name, "reason": reason, "duration_ms": Int((now - started) * 1000),
+                                     "removed": arc.animation(forKey: key) == nil])
+    }
+
+    static func spinning(in root: CALayer) -> [CALayer] {
+        var arcs: [CALayer] = []
+        if root.animation(forKey: key) != nil { arcs.append(root) }
+        for child in root.sublayers ?? [] { arcs += spinning(in: child) }
+        return arcs
+    }
+
+    // 等 SwiftUI 完成一次布局后检查，空闲时仅清理仍在转动的 Codex 弧线。
+    static func audit(in root: CALayer, snapshot: SurfaceState, expanded: Bool, reduced: Bool) {
+        let expected = snapshot.showsCodex && snapshot.activity.isWorking == true
+            && snapshot.activity.approvalThreadId == nil && !reduced
+        let arcs = spinning(in: root)
+        let codex = arcs.filter { $0.name?.hasPrefix("codex.") == true }
+        let matches = codex.count == (expected ? 1 : 0)
+        RingLog.record(matches ? "audit" : "mismatch", [
+            "expected": expected, "count": codex.count, "layers": arcs.compactMap(\.name),
+            "expanded": expanded, "reduced": reduced
+        ])
+        if !expected {
+            for arc in codex { stop(arc, reason: "audit") }
+        }
+    }
+}
+
 // 仅在额度或颜色变化时生成新图。把旋转交给合成器，保留当前动画相位。
 private struct SpinningQuotaArc: NSViewRepresentable, Equatable {
     let fraction: CGFloat
@@ -429,6 +484,22 @@ private struct SpinningQuotaArc: NSViewRepresentable, Equatable {
     final class ArcView: NSView {
         let arc = CALayer()
         var rendered: SpinningQuotaArc?
+        private let id = String(UUID().uuidString.prefix(8))
+
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            if window == nil {
+                RingMotion.stop(arc, reason: "detach")
+            } else {
+                startIfNeeded()
+            }
+        }
+
+        func startIfNeeded() {
+            guard window != nil, let rendered else { return }
+            let agent = rendered.palette == .codex ? "codex" : "antigravity"
+            RingMotion.start(arc, name: agent + "." + id)
+        }
 
         override func hitTest(_ point: NSPoint) -> NSView? { nil }
     }
@@ -443,18 +514,13 @@ private struct SpinningQuotaArc: NSViewRepresentable, Equatable {
         view.arc.contentsScale = 4
         view.arc.minificationFilter = .linear
         view.layer?.addSublayer(view.arc)
-        let rotation = CABasicAnimation(keyPath: "transform.rotation.z")
-        rotation.fromValue = 0.0
-        rotation.toValue = -2 * Double.pi
-        rotation.duration = 2.4
-        rotation.repeatCount = .infinity
-        rotation.timingFunction = CAMediaTimingFunction(name: .linear)
-        view.arc.add(rotation, forKey: "quotaRotation")
         return view
     }
 
     func updateNSView(_ view: ArcView, context: Context) {
+        defer { view.startIfNeeded() }
         guard view.rendered != self else { return }
+        if view.rendered?.palette != palette { RingMotion.stop(view.arc, reason: "agent_change") }
         let stroke = RotatingQuotaStroke(fraction: fraction, palette: palette, degrees: -90)
             .frame(width: ringDiameter, height: ringDiameter)
         let renderer = ImageRenderer(content: stroke)
@@ -465,6 +531,11 @@ private struct SpinningQuotaArc: NSViewRepresentable, Equatable {
         view.arc.contents = image
         CATransaction.commit()
         view.rendered = self
+    }
+
+    static func dismantleNSView(_ view: ArcView, coordinator: ()) {
+        view.rendered = nil
+        RingMotion.stop(view.arc, reason: "dismantle")
     }
 }
 

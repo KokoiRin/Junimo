@@ -1,6 +1,6 @@
 import Darwin
 import Foundation
-import JunimoCore
+@testable import JunimoCore
 
 func fail(_ message: String) -> Never {
     fputs("Backend contract test failed: \(message)\n", stderr)
@@ -32,12 +32,12 @@ guard CommandLine.arguments.count == 2 else {
 setenv("JUNIMO_BACKEND_EXECUTABLE", CommandLine.arguments[1], 1)
 
 Task {
-    // Swift 启动真实 Go 后端后，连续读取应得到递增的快照版本，并能读到 Codex 工作状态。
+    // Swift 启动真实后端后，连续读取应得到递增的快照版本，并能读到 Codex 工作状态。
     let port = 46_000 + Int(getpid() % 1_000)
     let directory = FileManager.default.temporaryDirectory.appendingPathComponent("junimo-shortcuts-contract-\(UUID().uuidString)")
     setenv("JUNIMO_DATA_DIR", directory.path, 1)
     defer { try? FileManager.default.removeItem(at: directory) }
-    let backend = GoBackendClient(port: port)
+    let backend = LocalBackendClient(port: port)
     do {
         try await backend.start()
         let first = try await backend.loadState()
@@ -56,6 +56,31 @@ Task {
             "Codex activity should decode independently from usage"
         )
 
+        // 上一实例在同一游标留下高版本的工作中快照时，新实例超时应返回无变化，不能重放旧任务。
+        for attempt in 0..<10 {
+            guard let cursor = backend.currentStateVersion() else { fail("缺少状态游标") }
+            let url = URL(string: "http://127.0.0.1:\(port)/state?after=\(cursor)&wait=40")!
+            let request = URLRequest(url: url)
+            let headers = ["X-Junimo-Instance-ID": "previous", "X-Junimo-State-Version": "\(cursor + 1)",
+                           "Content-Type": "application/json"]
+            let response = HTTPURLResponse(url: url, statusCode: 200, httpVersion: "HTTP/1.1", headerFields: headers)!
+            var old = first
+            old.activity.isWorking = true
+            old.revision = 999_999
+            let cache = URLCache.shared
+            cache.storeCachedResponse(CachedURLResponse(response: response, data: try JSONEncoder().encode(old),
+                                                        storagePolicy: .allowedInMemoryOnly), for: request)
+            defer { cache.removeCachedResponse(for: request) }
+            try expect(cache.cachedResponse(for: request) != nil, "旧实例缓存未准备好")
+            if let change = try await backend.waitForStateChange(waitMilliseconds: 40) {
+                try expect(change.revision != old.revision, "长轮询重放了旧实例的工作状态")
+                try expect(attempt < 9, "始终未观测到无变化的长轮询")
+                continue
+            }
+            try expect(backend.currentStateVersion() == cursor, "304 不应推进状态游标")
+            break
+        }
+
         // 真实客户端必须读取首次导入的收藏、保存调序结果，并从后端重启后的磁盘恢复同一列表。
         let imported = try await backend.loadAppShortcuts()
         try expect(imported.items.map(\.bundleId) == ["com.openai.codex"], "missing initial app import")
@@ -63,7 +88,7 @@ Task {
         let result = try await backend.saveAppShortcuts(saved, revision: imported.revision)
         try expect(result.items == saved, "saved list should match confirmed backend response")
 
-        // 真实 Swift-Go 请求应只在可见收藏内循环，空栏返回空目标，过时列表返回可识别的冲突。
+        // 真实 Swift-backend 请求应只在可见收藏内循环，空栏返回空目标，过时列表返回可识别的冲突。
         let next = try await backend.selectAppShortcut(AppShortcutSelectionRequest(
             revision: result.revision, visibleCount: 2, activeId: "com.apple.finder", direction: 1))
         try expect(next == saved[1], "selection should decode the adjacent visible app")
@@ -89,7 +114,7 @@ Task {
         try expect(afterConflict == result, "conflict must preserve the saved snapshot")
 
         // 已有同协议后端占用端口时，另一客户端必须启动失败，不能冒用已有后端或关闭它。
-        let duplicate = GoBackendClient(port: port)
+        let duplicate = LocalBackendClient(port: port)
         var rejectedDuplicate = false
         do {
             try await duplicate.start()
@@ -144,7 +169,7 @@ Task {
         await store.stop()
 
         backend.stop()
-        print("Junimo Swift-Go v7 contract tests passed")
+        print("Junimo Swift-backend v7 contract tests passed")
         try? FileManager.default.removeItem(at: directory)
         exit(0)
     } catch {

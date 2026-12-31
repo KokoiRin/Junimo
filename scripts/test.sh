@@ -2,6 +2,7 @@
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
+source "$ROOT_DIR/scripts/backend.sh"
 bash "$ROOT_DIR/Tests/JunimoRuntimeTests/main.sh"
 BUILD_DIR="$ROOT_DIR/.build/direct"
 mkdir -p "$BUILD_DIR"
@@ -9,7 +10,10 @@ mkdir -p "$BUILD_DIR/module-cache"
 export GOCACHE="$BUILD_DIR/go-build-cache"
 
 go test "$ROOT_DIR/backend/..."
-go build -o "$BUILD_DIR/junimo-backend" "$ROOT_DIR/backend/cmd/junimo-backend"
+rust_command test
+JUNIMO_BACKEND=go build_backend "$BUILD_DIR/junimo-go"
+JUNIMO_BACKEND=rust build_backend "$BUILD_DIR/junimo-rust"
+cp "$BUILD_DIR/junimo-${JUNIMO_BACKEND:-rust}" "$BUILD_DIR/junimo-backend"
 
 swiftc \
   -enable-testing \
@@ -72,7 +76,10 @@ swiftc \
   -Xlinker -rpath \
   -Xlinker "$BUILD_DIR"
 
-"$BUILD_DIR/JunimoBackendContractTests" "$BUILD_DIR/junimo-backend"
+for backend in go rust; do
+  echo "Testing Swift + $backend"
+  "$BUILD_DIR/JunimoBackendContractTests" "$BUILD_DIR/junimo-$backend"
+done
 
 swiftc \
   -I "$BUILD_DIR" \
@@ -94,5 +101,6 @@ swiftc \
   -Xlinker "$BUILD_DIR"
 
 "$BUILD_DIR/JunimoVisualTests"
+"$BUILD_DIR/JunimoVisualTests" --ring-transition
 
 echo "Junimo shell smoke tests passed"

@@ -2,6 +2,7 @@
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
+source "$ROOT_DIR/scripts/backend.sh"
 APP_DIR="$ROOT_DIR/.build/app/Junimo.app"
 CONTENTS_DIR="$APP_DIR/Contents"
 MACOS_DIR="$CONTENTS_DIR/MacOS"
@@ -27,7 +28,7 @@ mkdir -p "$BUILD_DIR/module-cache"
 
 export GOCACHE="$ROOT_DIR/.build/go-build-cache"
 MACOSX_DEPLOYMENT_TARGET="$DEPLOYMENT_TARGET" \
-  go build -o "$MACOS_DIR/junimo-backend" "$ROOT_DIR/backend/cmd/junimo-backend"
+  build_backend "$MACOS_DIR/junimo-backend"
 
 swiftc \
   -target "$SWIFT_TARGET" \

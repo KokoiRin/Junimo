@@ -22,7 +22,7 @@ public struct CodexUsageWindow: Codable, Equatable {
     }
 }
 
-// CodexUsageSnapshot 是 Go 已缓存的用量事实，Swift 不直接查询 Codex。
+// CodexUsageSnapshot 是后端已缓存的用量事实，Swift 不直接查询 Codex。
 public struct CodexUsageSnapshot: Codable, Equatable {
     public var status: CodexUsageStatus
     public var primary: CodexUsageWindow?

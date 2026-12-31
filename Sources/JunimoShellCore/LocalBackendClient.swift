@@ -15,18 +15,28 @@ public extension ShellBackendClient {
     }
 }
 
-public final class GoBackendClient: ShellBackendClient, AppShortcutsBackend {
+public final class LocalBackendClient: ShellBackendClient, AppShortcutsBackend {
     private struct HealthResponse: Decodable {
         var status: String
         var protocolVersion: Int
         var instanceId: String?
     }
 
+    // 304 在本地协议中表示没有新状态。共享缓存可能把上一实例的旧响应体
+    // 和本次 304 的新实例头合并，导致旧 revision 跨进程覆盖当前状态。
+    private static let transport: URLSession = {
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.urlCache = nil
+        configuration.requestCachePolicy = .reloadIgnoringLocalCacheData
+        return URLSession(configuration: configuration)
+    }()
+
     private static let supportedProtocolVersion = 7
     private static let longPollWaitMilliseconds = 25_000
     private static let longPollRequestTimeout: TimeInterval = 35
     private static let stateVersionHeader = "X-Junimo-State-Version"
     private let port: Int
+    private let ringLogDirectory: URL?
     private let connectionLock = NSLock()
     private var lastStateVersion: UInt64?
     private var process: Process?
@@ -36,7 +46,8 @@ public final class GoBackendClient: ShellBackendClient, AppShortcutsBackend {
     public var supportsLongPolling: Bool { currentStateVersion() != nil }
     public var shortcutsInstanceID: String? { connectionLock.withLock { instanceID } }
 
-    public init(port: Int = 44832) {
+    public init(port: Int = 44832, ringLogDirectory: URL? = nil) {
+        self.ringLogDirectory = ringLogDirectory
         self.port = port
     }
 
@@ -59,6 +70,7 @@ public final class GoBackendClient: ShellBackendClient, AppShortcutsBackend {
             "JUNIMO_BACKEND_PORT": "\(port)",
             "JUNIMO_INSTANCE_ID": instanceID
         ]) { _, new in new }
+        if let ringLogDirectory { process.environment?["JUNIMO_RING_LOG_DIR"] = ringLogDirectory.path }
         self.process = process
         resetConnection(instanceID: instanceID)
         do {
@@ -81,12 +93,16 @@ public final class GoBackendClient: ShellBackendClient, AppShortcutsBackend {
 
     public func loadState() async throws -> SurfaceState {
         guard process?.isRunning == true else { throw BackendError.backendExited }
-        let (data, response) = try await URLSession.shared.data(from: baseURL.appendingPathComponent("state"))
+        let (data, response) = try await Self.transport.data(from: baseURL.appendingPathComponent("state"))
         try validate(response)
         return try decodeState(data, response: response)
     }
 
     public func waitForStateChange() async throws -> SurfaceState? {
+        try await waitForStateChange(waitMilliseconds: Self.longPollWaitMilliseconds)
+    }
+
+    func waitForStateChange(waitMilliseconds: Int) async throws -> SurfaceState? {
         guard let after = currentStateVersion() else {
             return try await loadState()
         }
@@ -94,13 +110,14 @@ public final class GoBackendClient: ShellBackendClient, AppShortcutsBackend {
         var components = URLComponents(url: baseURL.appendingPathComponent("state"), resolvingAgainstBaseURL: false)!
         components.queryItems = [
             URLQueryItem(name: "after", value: "\(after)"),
-            URLQueryItem(name: "wait", value: "\(Self.longPollWaitMilliseconds)")
+            URLQueryItem(name: "wait", value: "\(waitMilliseconds)")
         ]
         var request = URLRequest(url: components.url!)
         request.timeoutInterval = Self.longPollRequestTimeout
-        let (data, response) = try await URLSession.shared.data(for: request)
+        let (data, response) = try await Self.transport.data(for: request)
         if let http = response as? HTTPURLResponse, http.statusCode == 304 {
             try validateInstance(http)
+            if ringLogDirectory != nil { await RingLog.record("unchanged", ["version": after]) }
             return nil
         }
         try validate(response)
@@ -120,7 +137,7 @@ public final class GoBackendClient: ShellBackendClient, AppShortcutsBackend {
         ]
         var request = URLRequest(url: components.url!)
         request.timeoutInterval = Self.longPollRequestTimeout
-        let (data, response) = try await URLSession.shared.data(for: request)
+        let (data, response) = try await Self.transport.data(for: request)
         if let http = response as? HTTPURLResponse, http.statusCode == 304 {
             try validateInstance(http)
             return nil
@@ -150,7 +167,7 @@ public final class GoBackendClient: ShellBackendClient, AppShortcutsBackend {
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         request.setValue(shortcutsInstanceID, forHTTPHeaderField: "X-Junimo-Instance-ID")
         request.httpBody = try JSONEncoder().encode(selection)
-        let (data, response) = try await URLSession.shared.data(for: request)
+        let (data, response) = try await Self.transport.data(for: request)
         if let http = response as? HTTPURLResponse, http.statusCode == 409 {
             try validateInstance(http)
             throw AppShortcutError.conflict
@@ -170,7 +187,7 @@ public final class GoBackendClient: ShellBackendClient, AppShortcutsBackend {
             request.setValue(expectedInstanceID, forHTTPHeaderField: "X-Junimo-Instance-ID")
             request.httpBody = try JSONEncoder().encode(AppShortcutList(items: items, revision: revision))
         }
-        let (data, response) = try await URLSession.shared.data(for: request)
+        let (data, response) = try await Self.transport.data(for: request)
         if let http = response as? HTTPURLResponse, !(200..<300).contains(http.statusCode) {
             try validateInstance(http)
             if http.statusCode == 409 { throw AppShortcutError.conflict }
@@ -188,7 +205,7 @@ public final class GoBackendClient: ShellBackendClient, AppShortcutsBackend {
     private func isHealthy() async throws -> Bool {
         guard let instanceID = shortcutsInstanceID, process?.isRunning == true else { return false }
         do {
-            let (data, response) = try await URLSession.shared.data(from: baseURL.appendingPathComponent("health"))
+            let (data, response) = try await Self.transport.data(from: baseURL.appendingPathComponent("health"))
             guard (response as? HTTPURLResponse)?.statusCode == 200 else {
                 return false
             }
@@ -224,7 +241,7 @@ public final class GoBackendClient: ShellBackendClient, AppShortcutsBackend {
         }
     }
 
-    private func currentStateVersion() -> UInt64? {
+    func currentStateVersion() -> UInt64? {
         connectionLock.withLock { lastStateVersion }
     }
 

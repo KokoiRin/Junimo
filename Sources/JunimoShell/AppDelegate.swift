@@ -25,7 +25,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.accessory)
 
-        let backend = GoBackendClient()
+        let logs = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Logs/Junimo", isDirectory: true)
+        RingLog.start(in: logs)
+        let backend = LocalBackendClient(ringLogDirectory: logs)
         let state = ShellState(backend: backend)
         shellState = state
         observeCompletions(in: state)
@@ -69,6 +71,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         panelController = nil
         lifecycleWindow?.close()
         lifecycleWindow = nil
+        RingLog.stop()
     }
 
     @objc private func showPanelFromMenu() {
@@ -112,7 +115,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         menu.items.first { $0.action == #selector(toggleAppBar) }?.state = presentation.enabled ? .on : .off
     }
 
-    // observeCompletions 只消费 Go 稳定完成事件，重复 state 轮询不会重复投递。
+    // observeCompletions 只消费 后端提供的稳定完成事件，重复 state 轮询不会重复投递。
     private func observeCompletions(in state: ShellState) {
         activityObservation = state.$surfaceState
             .sink { [weak self] snapshot in

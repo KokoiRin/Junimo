@@ -30,7 +30,7 @@ let stateJSON = """
 """
 
 // 旧后端没有游标时保留定时刷新，损坏的新快照不能启用长轮询，读到带版本的完整快照后才切换。
-let pollingClient = GoBackendClient()
+let pollingClient = LocalBackendClient()
 let fixtureURL = URL(fileURLWithPath: "/state")
 func stateResponse(version: String?) -> HTTPURLResponse {
     let fields = version.map { ["X-Junimo-State-Version": $0] }
@@ -81,7 +81,7 @@ for (remaining, duration, summary) in [(0, 300, "0%"), (100, 10_080, "100%")] {
     )
 }
 
-// Go 已建立历史基线后，Swift 收到的第一条完成事件必须立即提醒，重复快照不得再次提醒。
+// 后端已建立历史基线后，Swift 收到的第一条完成事件必须立即提醒，重复快照不得再次提醒。
 var gate = CodexCompletionNotificationGate()
 let fresh = CodexCompletionEvent(id: "turn-new", threadId: "thread-new", title: "新任务", completedAt: 2)
 expect(gate.observe(fresh) == fresh, "The first backend completion event should notify")

@@ -15,17 +15,23 @@ Junimo 让你不打开 Codex 也能看到剩余用量和等待授权的任务。
 - 用一个本地 JSON 文件新增、删除和排序网站或应用入口。
 - 保存配置后立即刷新，不需要重新构建或重启 Junimo。
 
+## Rust 后端试用
+
+本分支默认构建 Rust 后端。Swift 仍通过 v7 本机接口连接独立的 `junimo-backend`。Go 版保留用于对照，运行 `JUNIMO_BACKEND=go scripts/run.sh` 即可回退。两版共用收藏文件和回调入口。详见 [模块设计、测试与性能测量](backend-rs/README.md)。
+
 ## 运行要求
 
 - Apple Silicon Mac
 - macOS 14 或更高版本
-- [Go 1.26](https://go.dev/dl/)
+- Rust 稳定版（含 Cargo，使用 2024 edition）
+- [Go 1.26](https://go.dev/dl/) 供双版本测试或 Go 构建使用
 - Xcode Command Line Tools，其中需要包含 `swiftc`
 - 本机已经安装并登录 Codex
 
 可以先检查环境：
 
 ```bash
+cargo --version
 go version
 swiftc --version
 codex --version
@@ -53,13 +59,17 @@ scripts/run.sh
 scripts/run.sh --install
 ```
 
+### Codex 额度刷新
+
+Rust 版每 30 秒优先连接已运行的本机 Codex 服务查询周额度，查完断开。服务不可用时才按需启动临时进程。旧版会话数据库不兼容时也可能触发临时查询。Junimo 不会启动或停止系统里的共享服务。
+
 ### Codex 任务回调
 
 安装到“应用程序”后，将 [Junimo 的 Codex 回调配置](integrations/codex/hooks.json) 中的四组事件加入 `~/.codex/hooks.json`（自定义 `CODEX_HOME` 时使用该目录）。文件不存在时可直接复制。升级时只需补上 `PermissionRequest`。打开 Codex CLI，输入 `/hooks`，核对并信任调用 Junimo 的命令。
 
 本地会话请求授权约一秒后，Junimo 会核对当前轮次和写入进程，短时间内已处理的请求不会亮灯。只有等待期间才额外检查状态。桌面端记录授权答复后会清除标志。多个请求并发时，答复日志缺少会话编号，Junimo 会按各会话的工具执行记录、结束或中断信号分别清除，长命令可能要等执行完。只支持触发 `PermissionRequest` 且有本地执行记录的请求，无法覆盖所有插件弹窗或纯云端任务。Junimo 不会替你批准或拒绝操作。
 
-开始信号会立刻点亮绿环。Stop 到达后，后端读取持久化的成功记录，再发送一次通知。中断只触发状态核对。命令只向本机 Junimo 转交事件类型、会话 ID 和轮次 ID。每次启动采集后，收到首个回调前按原有的 3 秒周期检查；收到回调后，空闲时每 8 秒补查一次，以找回漏掉的信号。
+开始信号会立刻点亮绿环。Stop 到达后，后端读取持久化的成功记录，再发送一次通知。中断只触发状态核对。命令只向本机 Junimo 转交事件类型、会话 ID 和轮次 ID。Rust 后端在工作中每 2 秒复核一次，收到 Stop 后加快到 350 毫秒。空闲时，首次收到回调前每 3 秒检查一次，之后每 8 秒补查一次。
 
 ### Antigravity 完成提醒
 
@@ -83,7 +93,7 @@ scripts/run.sh --install
 
 ## Grok Bot 用量
 
-Grok Bot 圆环显示本周剩余用量。Go 后端每 30 秒读取 Grok Bot 桌面应用的本机用量缓存，跟随原应用更新；悬停可查看采样时间。打开 Grok Bot 的 Settings → Usage & Billing 可以刷新原应用数据。
+Grok Bot 圆环显示本周剩余用量。后端每 30 秒读取 Grok Bot 桌面应用的本机用量缓存，跟随原应用更新；悬停可查看采样时间。打开 Grok Bot 的 Settings → Usage & Billing 可以刷新原应用数据。
 
 读取范围为 `~/.grokbot/settings.json` 的当前账户/团队与 `~/Library/Application Support/Grok Bot/sand-client-persistence` 的对应用量缓存，不读取登录凭据。账户切换、缓存超过原有效期或 24 小时、跨过额度重置时间、格式不支持时显示 `—`，Codex 继续独立刷新。支持 Grok Bot 0.79.2 的 v2 缓存和 1.1.0 的 v3 缓存，并校验缓存中实际查询的团队归属；原应用升级可能需要更新适配器。
 
@@ -105,9 +115,9 @@ Grok Bot 圆环显示本周剩余用量。Go 后端每 30 秒读取 Grok Bot 桌
 
 应用栏固定显示在刘海右侧，“显示应用栏”可临时关闭。最多直接展示 4 个应用，超出的应用进入“更多”。右侧空间不足时会进一步收起图标；仍需在实际屏幕上确认没有与其他菜单栏图标冲突。展开 Junimo 大面板时应用栏暂时隐藏。
 
-常用应用由 Go 后端保存到 `~/Library/Application Support/Junimo/app-shortcuts.json`，首次只导入旧快捷配置中的应用项目。之后独立管理；清空后保持为空，原有网页快捷入口仍留在展开面板。显示开关由 macOS 偏好设置保存。切换应用使用系统打开动作，具体多窗口、最小化恢复和跨桌面行为由 macOS 与目标应用决定。
+常用应用由后端保存到 `~/Library/Application Support/Junimo/app-shortcuts.json`，首次只导入旧快捷配置中的应用项目。之后独立管理；清空后保持为空，原有网页快捷入口仍留在展开面板。显示开关由 macOS 偏好设置保存。切换应用使用系统打开动作，具体多窗口、最小化恢复和跨桌面行为由 macOS 与目标应用决定。
 
-本机协议 v6 增加 `GET/PUT /app-shortcuts`；PUT 使用 JSON `{"revision":1,"items":[{"bundleId":"com.openai.codex","name":"Codex"}]}`，并携带当前启动实例的 `X-Junimo-Instance-ID`。保存前先 GET 获取最新 `revision`；旧版本写入返回 409，未提供版本返回 428，防止覆盖其他修改。界面每秒同步后端收藏，发生保存冲突时刷新列表并提示重新操作。
+本机协议 v6 增加 `GET/PUT /app-shortcuts`；PUT 使用 JSON `{"revision":1,"items":[{"bundleId":"com.openai.codex","name":"Codex"}]}`，并携带当前启动实例的 `X-Junimo-Instance-ID`。保存前先 GET 获取最新 `revision`；旧版本写入返回 409，未提供版本返回 428，防止覆盖其他修改。界面通过长轮询同步后端收藏，发生保存冲突时刷新列表并提示重新操作。
 
 `POST /app-shortcuts/selection` 接收同一实例的 JSON `{"revision":1,"visibleCount":3,"activeId":"com.openai.codex","direction":1}`，方向为 `-1` 或 `1`。后端在当前收藏的可见前缀中选出相邻应用，返回 `{"item":...}`；空栏返回 `{"item":null}`，过时版本返回 409。该接口不修改收藏，也不执行应用打开动作。
 
@@ -221,7 +231,7 @@ scripts/run.sh
 scripts/verify_ci.sh
 ```
 
-它会执行 Go 测试、Swift 行为测试、Swift-to-Go 契约测试、视觉回归和 App Bundle 构建。
+它会执行 Rust 和 Go 测试、Swift 行为测试、两版后端的 Swift 契约测试、视觉回归和 App Bundle 构建。
 
 ## 本地数据
 
@@ -242,7 +252,19 @@ scripts/run.sh        # 构建并启动
 scripts/verify_ci.sh  # 运行完整本地验证
 ```
 
+### 圆环为什么还在转
+
+在项目目录运行 `scripts/ring_trace.py --motion` 查看开转、停转、持续时间和异常。运行 `scripts/ring_trace.py --limit 80` 可按本地时间回看完整链路，用 `--pid` 限定某次外壳运行。
+
+- 先看 Rust 的「状态变化」和「定时复核」。`writers` 是持有写锁且最新轮次仍在进行的会话，`work` 是仍在执行的 ChatGPT Work 路由，`starts` 是开始回调后的短暂保护。状态不变时约每分钟采样一次。
+- 用 `revision` 对照「后端返回」和「界面采用」。每个状态版本仅记首次返回，同一状态被其他客户端先读时序号可能跳过。长轮询超时应为「轮询无变化」。接口禁用缓存，避免系统将旧实例的工作状态与当前 304 响应合并。
+- 按 `layer` 配对「图层开转」与「图层停转」。工作中切换布局或额度加载完成时可能重建图层。停转时 `removed=true` 表示已移除动画。界面更新约 350 毫秒后核对旋转图层，空闲仍有绿环会记录「图层异常」并清理。强制退出可能没有停转记录。
+
+日志在 `~/Library/Logs/Junimo/ring-{backend,shell}.jsonl`，各保留当前和上一份文件，每份上限 512 KiB。会话和轮次只记进程内临时标签，不写入标题、正文或完整 ID。日志仅供本机排查。
+
 ### 本机性能检查
+
+完成一次 `scripts/test.sh` 后，用 `python3 scripts/compare_backends.py` 对比两版后端。脚本使用独立端口和临时收藏，结果写入 `.build/backend-comparison.json`。以下旧基线覆盖 Swift 圆环和 Go 采集逻辑。
 
 第一次在装有 Codex、屏幕已解锁的 Mac 上运行 `scripts/verify_ci.sh --perf-baseline`。此后在同一工作区运行 `scripts/verify_ci.sh`，就会测量当前改动并与基线比较。性能采样约多用一分钟，平时使用 Junimo 没有额外的采样进程。只跑功能测试可用 `scripts/test.sh`。
 

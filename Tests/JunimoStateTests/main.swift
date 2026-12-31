@@ -2,7 +2,7 @@ import Combine
 import Foundation
 import JunimoCore
 
-// FakeBackend 只模拟 v5 只读快照与生命周期，不重新实现 Go 产品逻辑。
+// FakeBackend 只模拟 v5 只读快照与生命周期，不重新实现后端产品逻辑。
 final class FakeBackend: ShellBackendClient {
     private let lock = NSLock()
     private var states: [SurfaceState]

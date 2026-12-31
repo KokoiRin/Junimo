@@ -25,6 +25,8 @@ final class NotchPanelController {
     private let quickLaunchStore: QuickLaunchConfigurationStore
     private let panel: JunimoPanel
     private var laneWidth = JunimoPanelLayout.collapsedCapsuleLaneWidth(showsCodex: false, showsGrok: false, showsAntigravity: false)
+    private var auditTask: Task<Void, Never>?
+    private var ringObservation: AnyCancellable?
     private var laneObservation: AnyCancellable?
     private let expandedSize = NSSize(
         width: JunimoPanelLayout.expandedWidth,
@@ -70,8 +72,10 @@ final class NotchPanelController {
         state.expansionDidChange = { [weak self] expanded in
             // ShellState 已在主线程；同步调整窗口，避免大视图先在旧 frame 中短暂绘制。
             self?.resize(expanded: expanded)
+            self?.scheduleRingAudit()
         }
 
+        ringObservation = state.$surfaceState.sink { [weak self] _ in self?.scheduleRingAudit() }
         laneObservation = state.$surfaceState
             .map { JunimoPanelLayout.collapsedCapsuleLaneWidth(showsCodex: $0.showsCodex, showsGrok: $0.showsGrok, showsAntigravity: $0.showsAntigravity) }
             .removeDuplicates()
@@ -129,7 +133,22 @@ final class NotchPanelController {
         show()
     }
 
+    private func scheduleRingAudit() {
+        auditTask?.cancel()
+        auditTask = Task { @MainActor [weak self] in
+            do { try await Task.sleep(for: .milliseconds(350)) } catch { return }
+            guard let self, let root = panel.contentView?.layer else { return }
+            RingMotion.audit(in: root, snapshot: state.surfaceState, expanded: state.isExpanded,
+                             reduced: NSWorkspace.shared.accessibilityDisplayShouldReduceMotion)
+        }
+    }
+
     func stop() {
+        auditTask?.cancel()
+        ringObservation?.cancel()
+        if let root = panel.contentView?.layer {
+            for arc in RingMotion.spinning(in: root) { RingMotion.stop(arc, reason: "quit") }
+        }
         quickLaunchStore.stop()
         panel.orderOut(nil)
     }
